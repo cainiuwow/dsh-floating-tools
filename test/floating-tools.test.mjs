@@ -1,0 +1,220 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const clientPath = path.resolve(__dirname, '../client.js');
+
+function loadPluginFactory() {
+  let loaded = null;
+  globalThis.window = {
+    __ModuleLoader__: {
+      load(entry) {
+        loaded = entry;
+      },
+    },
+  };
+  const source = fs.readFileSync(clientPath, 'utf8');
+  // Execute the module loader registration in-process with a stubbed React require.
+  const fn = new Function(source);
+  fn();
+  assert.ok(loaded, 'client.js should register via window.__ModuleLoader__.load');
+  const stubReact = {
+    createElement: () => null,
+    useCallback: fn => fn,
+    useEffect: () => {},
+    useMemo: fn => fn(),
+    useRef: v => ({ current: v }),
+    useState: v => [typeof v === 'function' ? v() : v, () => {}],
+  };
+  return loaded.factory(id => {
+    if (id === 'react') return stubReact;
+    throw new Error(`Unexpected require: ${id}`);
+  });
+}
+
+const plugin = loadPluginFactory();
+const {
+  evaluateExpression,
+  formatDisplayNumber,
+  smartParenToken,
+  calcLitigationFees,
+  calcArbitrationFees,
+  diffDays,
+  calcInterest,
+  calcSegmentedLprInterest,
+} = plugin.__test__;
+
+test('evaluateExpression handles basic arithmetic and precedence', () => {
+  assert.equal(evaluateExpression('1 + 2 * 3').value, 7);
+  assert.equal(evaluateExpression('(1 + 2) * 3').value, 9);
+  assert.equal(evaluateExpression('0.1 + 0.2').value, 0.3);
+  assert.equal(evaluateExpression('-5 + 12.5').value, 7.5);
+});
+
+test('evaluateExpression handles Chinese symbols, commas, and percentages', () => {
+  assert.equal(evaluateExpression('100,000 × 2.5%').value, 2500);
+  assert.equal(evaluateExpression('（120,000 - 20,000）÷ 4').value, 25000);
+  assert.equal(evaluateExpression('50%').value, 0.5);
+});
+
+test('evaluateExpression rejects division by zero and malformed expressions', () => {
+  assert.equal(evaluateExpression('10 / 0').ok, false);
+  assert.equal(evaluateExpression('(1 + 2').ok, false);
+  assert.equal(evaluateExpression('1 + * 2').ok, false);
+  assert.equal(evaluateExpression('').ok, false);
+});
+
+test('formatDisplayNumber groups thousands cleanly', () => {
+  assert.equal(formatDisplayNumber(1234567.89), '1,234,567.89');
+  assert.equal(formatDisplayNumber(-42000), '-42,000');
+  assert.equal(formatDisplayNumber(0), '0');
+});
+
+test('smartParenToken inserts matching parentheses', () => {
+  assert.equal(smartParenToken(''), '(');
+  assert.equal(smartParenToken('10+'), '(');
+  assert.equal(smartParenToken('(10+2'), ')');
+  assert.equal(smartParenToken('10'), '×(');
+});
+
+test('calcLitigationFees computes statutory property, preservation, execution, and half fees', () => {
+  const tenK = calcLitigationFees({ amount: 10000 });
+  assert.equal(tenK.acceptFee, 50);
+
+  const hundredK = calcLitigationFees({
+    amount: 100000,
+    includePreservation: true,
+    includeExecution: true,
+  });
+  assert.equal(hundredK.acceptFee, 2300);
+  assert.equal(hundredK.preservationFee, 1020);
+  assert.equal(hundredK.executionFee, 1400);
+  assert.equal(hundredK.total, 4720);
+
+  const big = calcLitigationFees({
+    amount: 5000000,
+    halfAccept: true,
+    includePreservation: true,
+  });
+  assert.equal(big.acceptFee, 23400); // 46800 / 2
+  assert.equal(big.preservationFee, 5000); // capped at 5,000
+
+  const labor = calcLitigationFees({ caseType: 'labor', amount: 80000 });
+  assert.equal(labor.acceptFee, 10);
+});
+
+test('calcArbitrationFees computes progressive acceptance and handling fees', () => {
+  assert.equal(calcArbitrationFees({ amount: 1000, handlingRatio: 0 }).acceptFee, 100);
+  assert.equal(calcArbitrationFees({ amount: 50000, handlingRatio: 0 }).acceptFee, 2550);
+  const halfM = calcArbitrationFees({ amount: 500000, handlingRatio: 0.3 });
+  assert.equal(halfM.acceptFee, 13550);
+  assert.equal(halfM.handlingFee, 4065);
+  assert.equal(halfM.total, 17615);
+});
+
+test('diffDays and calcInterest compute general and delay interest accurately', () => {
+  assert.equal(diffDays('2026-01-01', '2026-01-31'), 30);
+  assert.equal(diffDays('2026-02-01', '2026-01-01'), 0);
+
+  const general = calcInterest({
+    mode: 'general',
+    principal: 100000,
+    days: 365,
+    rate: 3.0,
+    rateUnit: 'year',
+    yearBasis: 365,
+  });
+  assert.equal(general.interest, 3000);
+  assert.equal(general.total, 103000);
+
+  const delay = calcInterest({
+    mode: 'delay',
+    principal: 100000,
+    days: 100,
+  });
+  assert.equal(delay.interest, 1750);
+  assert.equal(delay.total, 101750);
+});
+
+test('calcSegmentedLprInterest preserves exact day sum across rate changes (no off-by-one bug)', () => {
+  // 2024-07-22 LPR changed from 3.45% to 3.35%
+  const oneRes = calcSegmentedLprInterest({
+    principal: 100000,
+    startDate: '2024-07-20',
+    endDate: '2024-07-25',
+    lprTerm: '1y',
+    multiplier: 1,
+    dayCountMethod: 'one',
+    yearBasis: 365,
+  });
+  assert.equal(oneRes.ok, true);
+  assert.equal(oneRes.totalDays, 5);
+  assert.equal(oneRes.segments.length, 2);
+  assert.equal(oneRes.segments[0].days, 2); // 07-20, 07-21
+  assert.equal(oneRes.segments[1].days, 3); // 07-22, 07-23, 07-24
+  assert.equal(oneRes.segments.reduce((s, x) => s + x.days, 0), oneRes.totalDays);
+
+  const bothRes = calcSegmentedLprInterest({
+    principal: 100000,
+    startDate: '2024-07-20',
+    endDate: '2024-07-25',
+    lprTerm: '1y',
+    multiplier: 1,
+    dayCountMethod: 'both',
+    yearBasis: 365,
+  });
+  assert.equal(bothRes.totalDays, 6);
+  assert.equal(bothRes.segments[0].days, 2);
+  assert.equal(bothRes.segments[1].days, 4);
+  assert.equal(bothRes.segments.reduce((s, x) => s + x.days, 0), bothRes.totalDays);
+});
+
+test('calcSegmentedLprInterest handles 2019-08-20 PBOC->LPR transition, pre-2006 fallback, and reversed dates', () => {
+  const transition = calcSegmentedLprInterest({
+    principal: 100000,
+    startDate: '2019-08-18',
+    endDate: '2019-08-20',
+    lprTerm: '1y',
+    dayCountMethod: 'both',
+  });
+  assert.equal(transition.ok, true);
+  assert.equal(transition.totalDays, 3);
+  assert.equal(transition.segments.length, 2);
+  assert.equal(transition.segments[0].source, '央行基准');
+  assert.equal(transition.segments[0].rate, 0.0435);
+  assert.equal(transition.segments[0].days, 2);
+  assert.equal(transition.segments[1].source, 'LPR');
+  assert.equal(transition.segments[1].rate, 0.0425);
+  assert.equal(transition.segments[1].days, 1);
+
+  const pre2006 = calcSegmentedLprInterest({
+    principal: 100000,
+    startDate: '2006-08-15',
+    endDate: '2006-08-18',
+    lprTerm: '1y',
+    dayCountMethod: 'one',
+  });
+  assert.equal(pre2006.ok, true);
+  assert.equal(pre2006.segments[0].rate, 0.0612);
+
+  const reversed = calcSegmentedLprInterest({
+    principal: 100000,
+    startDate: '2025-05-01',
+    endDate: '2025-04-01',
+  });
+  assert.equal(reversed.ok, false);
+
+  const multiYear = calcSegmentedLprInterest({
+    principal: 500000,
+    startDate: '2023-01-01',
+    endDate: '2025-12-31',
+    lprTerm: '1y',
+    multiplier: 1.5,
+    dayCountMethod: 'one',
+  });
+  assert.equal(multiYear.ok, true);
+  assert.equal(multiYear.segments.reduce((s, x) => s + x.days, 0), multiYear.totalDays);
+});
