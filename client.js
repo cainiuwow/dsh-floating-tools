@@ -301,7 +301,10 @@ window.__ModuleLoader__.load({
       return { acceptFee, handlingFee, total };
     }
 
-    // 全国银行间同业拆借中心公布的 LPR 变动节点（2019-08-20 至今）
+    // 中国货币网历史公告为最新区间的核对来源。
+    const LPR_CHECKED_THROUGH = '2026-11-28';
+    const LPR_AFTER_CHECK_NOTE = `晚于 ${LPR_CHECKED_THROUGH} 的日期暂按最近公布的利率测算。`;
+    const LPR_HISTORY_URL = 'https://www.chinamoney.com.cn/chinese/bklpr/';
     const LPR_HISTORY = [
       { date: '2019-08-20', '1y': 0.0425, '5y': 0.0485 },
       { date: '2019-09-20', '1y': 0.0420, '5y': 0.0485 },
@@ -352,14 +355,15 @@ window.__ModuleLoader__.load({
     function toUtcDayNumber(dateStr) {
       if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return NaN;
       const [y, m, d] = dateStr.split('-').map(Number);
-      const ms = Date.UTC(y, m - 1, d);
-      if (Number.isNaN(ms)) return NaN;
-      return Math.floor(ms / 86400000);
+      const date = new Date(0);
+      date.setUTCFullYear(y, m - 1, d);
+      if (y < 1 || date.getUTCFullYear() !== y || date.getUTCMonth() !== m - 1 || date.getUTCDate() !== d) return NaN;
+      return date.getTime() / 86400000;
     }
 
     function fromUtcDayNumber(dayNum) {
       const dt = new Date(dayNum * 86400000);
-      const y = dt.getUTCFullYear();
+      const y = String(dt.getUTCFullYear()).padStart(4, '0');
       const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
       const d = String(dt.getUTCDate()).padStart(2, '0');
       return `${y}-${m}-${d}`;
@@ -385,6 +389,7 @@ window.__ModuleLoader__.load({
       multiplier = 1,
       dayCountMethod = 'one',
       yearBasis = 365,
+      manualAnnualRate = '',
     }) {
       if (!Number.isFinite(principal) || principal < 0) {
         return { ok: false, error: '请输入有效本金' };
@@ -395,7 +400,7 @@ window.__ModuleLoader__.load({
       const startDay = toUtcDayNumber(startDate);
       const endDay = toUtcDayNumber(endDate);
       if (Number.isNaN(startDay) || Number.isNaN(endDay)) {
-        return { ok: false, error: '' };
+        return { ok: false, error: startDate && endDate ? '请输入有效的起止日期' : '' };
       }
       if (endDay < startDay) {
         return { ok: false, error: '截止日期不能早于起算日期' };
@@ -412,15 +417,21 @@ window.__ModuleLoader__.load({
         ...LPR_HISTORY.map(row => ({ day: toUtcDayNumber(row.date), rate: row[key], source: 'LPR' })),
       ];
 
-      function rateAt(day) {
-        let chosen = timeline[0];
-        for (let i = timeline.length - 1; i >= 0; i--) {
-          if (timeline[i].day <= day) {
-            chosen = timeline[i];
-            break;
-          }
+      const firstDay = timeline[0].day;
+      const coverageEnd = toUtcDayNumber(LPR_CHECKED_THROUGH) + 1;
+      const uncovered = startDay < firstDay
+        ? { start: fromUtcDayNumber(startDay), end: fromUtcDayNumber(Math.min(exclusiveEnd, firstDay) - 1) }
+        : undefined;
+      if (uncovered) {
+        const rateLabel = String(manualAnnualRate).trim();
+        const rate = Number(rateLabel) / 100;
+        if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(rateLabel) || !Number.isFinite(rate)) {
+          return {
+            ok: false, uncovered,
+            error: `内置利率表起于 ${PBOC_BENCHMARK_HISTORY[0].date}。请手填此前区间已核实的适用年利率。`,
+          };
         }
-        return chosen;
+        timeline.unshift({ day: startDay, rate, source: '手填年利率', rateLabel });
       }
 
       function nextChangeDay(day, curRate, curSource) {
@@ -436,11 +447,11 @@ window.__ModuleLoader__.load({
       let rawTotalInterest = 0;
       let cur = startDay;
       while (cur < exclusiveEnd) {
-        const info = rateAt(cur);
+        const info = timeline.findLast(node => node.day <= cur);
         const nextDay = nextChangeDay(cur, info.rate, info.source);
         const segExclusiveEnd = Math.min(nextDay, exclusiveEnd);
         const segDays = segExclusiveEnd - cur;
-        const segInterestRaw = (principal * info.rate * multiplier * segDays) / yearBasis;
+        const segInterestRaw = (principal * info.rate * (info.rateLabel === undefined ? multiplier : 1) * segDays) / yearBasis;
         rawTotalInterest += segInterestRaw;
         segments.push({
           start: fromUtcDayNumber(cur),
@@ -448,18 +459,25 @@ window.__ModuleLoader__.load({
           days: segDays,
           rate: info.rate,
           source: info.source,
+          ...(info.rateLabel === undefined ? {} : { rateLabel: info.rateLabel }),
           interest: round2(segInterestRaw),
         });
         cur = segExclusiveEnd;
       }
 
       const interest = round2(rawTotalInterest);
+      const total = round2(principal + interest);
+      if (!Number.isFinite(interest) || !Number.isFinite(total)) {
+        return { ok: false, uncovered, error: '计息金额超出计算范围，请核对本金与利率。' };
+      }
       return {
         ok: true,
         totalDays,
         interest,
-        total: round2(principal + interest),
+        total,
         segments,
+        ...(uncovered ? { uncovered } : {}),
+        ...(exclusiveEnd > coverageEnd ? { afterCheckedThrough: true } : {}),
       };
     }
 
@@ -1553,6 +1571,7 @@ window.__ModuleLoader__.load({
       const [daysStr, setDaysStr] = useState('');
       const [lprTerm, setLprTerm] = useState('1y');
       const [lprMultiplierStr, setLprMultiplierStr] = useState('1');
+      const [manualAnnualRate, setManualAnnualRate] = useState('');
       const [rateUnit, setRateUnit] = useState('year');
       const [rateStr, setRateStr] = useState('3.00');
       const [yearBasis, setYearBasis] = useState(365);
@@ -1626,8 +1645,9 @@ window.__ModuleLoader__.load({
           multiplier: lprMultiplier,
           dayCountMethod,
           yearBasis,
+          manualAnnualRate,
         });
-      }, [interestMode, principal, startDate, endDate, lprTerm, lprMultiplier, dayCountMethod, yearBasis]);
+      }, [interestMode, principal, startDate, endDate, lprTerm, lprMultiplier, dayCountMethod, yearBasis, manualAnnualRate]);
 
       const intRes = useMemo(() => {
         if (interestMode === 'lpr') return null;
@@ -1675,12 +1695,16 @@ window.__ModuleLoader__.load({
           if (!lprRes?.ok) return '';
           const termLabel = lprTerm === '5y' ? '5年期以上LPR' : '1年期LPR';
           const methodLabel = dayCountMethod === 'both' ? '算头又算尾' : '算头不算尾';
+          const rules = lprRes.uncovered
+            ? `内置表起点以前按手填年利率，其余按${termLabel}档位的利率×${lprMultiplier}倍`
+            : `按${termLabel}×${lprMultiplier}倍`;
           const lines = [
-            `本金 ${formatYuan(principal)}，${startDate} 至 ${endDate}（${methodLabel}，共 ${lprRes.totalDays} 天），按${termLabel}×${lprMultiplier}倍（${yearBasis}天/年）分段计算：`,
+            `本金 ${formatYuan(principal)}，${startDate} 至 ${endDate}（${methodLabel}，共 ${lprRes.totalDays} 天），${rules}（${yearBasis}天/年）分段计算：`,
             ...lprRes.segments.map(
-              seg => `  ${seg.start} 至 ${seg.end}（${seg.days}天，${seg.source} ${(seg.rate * 100).toFixed(2)}%）：${formatYuan(seg.interest)}`
+              seg => `  ${seg.start} 至 ${seg.end}（${seg.days}天，${seg.source} ${seg.rateLabel ?? (seg.rate * 100).toFixed(2)}%）：${formatYuan(seg.interest)}`
             ),
             `总利息 ${formatYuan(lprRes.interest)}，本息合计 ${formatYuan(lprRes.total)}`,
+            ...(lprRes.afterCheckedThrough ? [LPR_AFTER_CHECK_NOTE] : []),
           ];
           return lines.join('\n');
         }
@@ -1891,6 +1915,7 @@ window.__ModuleLoader__.load({
                 value: startDate,
                 onChange: e => {
                   setStartDate(e.target.value);
+                  setManualAnnualRate('');
                   syncDateDays(e.target.value, endDate);
                 },
                 'aria-label': '起算日期',
@@ -1904,6 +1929,7 @@ window.__ModuleLoader__.load({
                 value: endDate,
                 onChange: e => {
                   setEndDate(e.target.value);
+                  setManualAnnualRate('');
                   syncDateDays(startDate, e.target.value);
                 },
                 'aria-label': '截止日期',
@@ -1918,6 +1944,7 @@ window.__ModuleLoader__.load({
                 value: dayCountMethod,
                 onChange: e => {
                   const next = e.target.value;
+                  setManualAnnualRate('');
                   setDayCountMethod(next);
                   syncDateDays(startDate, endDate, next);
                 },
@@ -1987,6 +2014,22 @@ window.__ModuleLoader__.load({
               )
             )
           ),
+
+          interestMode === 'lpr' && lprRes?.uncovered &&
+            h('label', { className: 'dsh-ft-field' },
+              h('span', { className: 'dsh-ft-label' }, `${lprRes.uncovered.start} 至 ${lprRes.uncovered.end} 的适用年利率（%）`),
+              h('input', {
+                type: 'text', inputMode: 'decimal', className: 'dsh-ft-input',
+                value: manualAnnualRate,
+                onChange: e => setManualAnnualRate(e.target.value),
+              })
+            ),
+          interestMode === 'lpr' && h('div', { className: 'dsh-ft-hint' },
+            `内置起点 ${PBOC_BENCHMARK_HISTORY[0].date}，LPR 已核验至 ${LPR_CHECKED_THROUGH}。 `,
+            h('a', { href: LPR_HISTORY_URL, target: '_blank', rel: 'noopener noreferrer' }, 'LPR 官方数据')
+          ),
+          interestMode === 'lpr' && lprRes?.afterCheckedThrough &&
+            h('div', { className: 'dsh-ft-hint' }, LPR_AFTER_CHECK_NOTE),
 
           interestMode === 'general' && h('div', { className: 'dsh-ft-field' },
             h('div', { className: 'dsh-ft-field-row' },
@@ -2070,7 +2113,7 @@ window.__ModuleLoader__.load({
                   lprRes.segments.map((seg, idx) =>
                     h('div', { key: `${seg.start}-${idx}`, className: 'dsh-ft-seg-row' },
                       h('span', null, `${seg.start}~${seg.end} (${seg.days}天)`),
-                      h('span', null, `${(seg.rate * 100).toFixed(2)}% · ${formatYuan(seg.interest)}`)
+                      h('span', null, `${seg.rateLabel === undefined ? '' : '手填 '}${seg.rateLabel ?? (seg.rate * 100).toFixed(2)}% · ${formatYuan(seg.interest)}`)
                     )
                   )
                 ),
@@ -2083,6 +2126,7 @@ window.__ModuleLoader__.load({
                       setStartDate('');
                       setEndDate('');
                       setDaysStr('');
+                      setManualAnnualRate('');
                     },
                   }, '重置'),
                   h('button', { type: 'button', className: 'dsh-ft-small-btn', onClick: () => copyText(buildIntCopy()) }, copied ? '已复制 ✓' : '复制明细')

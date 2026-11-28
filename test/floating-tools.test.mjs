@@ -260,7 +260,7 @@ test('calcSegmentedLprInterest preserves exact day sum across rate changes (no o
   assert.equal(bothRes.segments.reduce((s, x) => s + x.days, 0), bothRes.totalDays);
 });
 
-test('calcSegmentedLprInterest handles 2019-08-20 PBOC->LPR transition, pre-2006 fallback, and reversed dates', () => {
+test('calcSegmentedLprInterest handles the PBOC to LPR transition and rejects reversed dates', () => {
   const transition = calcSegmentedLprInterest({
     principal: 100000,
     startDate: '2019-08-18',
@@ -285,8 +285,8 @@ test('calcSegmentedLprInterest handles 2019-08-20 PBOC->LPR transition, pre-2006
     lprTerm: '1y',
     dayCountMethod: 'one',
   });
-  assert.equal(pre2006.ok, true);
-  assert.equal(pre2006.segments[0].rate, 0.0612);
+  assert.equal(pre2006.ok, false);
+  assert.deepEqual(pre2006.uncovered, { start: '2006-08-15', end: '2006-08-17' });
 
   const reversed = calcSegmentedLprInterest({
     principal: 100000,
@@ -305,4 +305,47 @@ test('calcSegmentedLprInterest handles 2019-08-20 PBOC->LPR transition, pre-2006
   });
   assert.equal(multiYear.ok, true);
   assert.equal(multiYear.segments.reduce((s, x) => s + x.days, 0), multiYear.totalDays);
+});
+
+test('out-of-table rates apply to the submitted dates without a built-in multiplier', () => {
+  const input = { principal: 365000, startDate: '2006-08-18', endDate: '2006-08-19',
+    dayCountMethod: 'both', multiplier: 2 };
+  const missing = calcSegmentedLprInterest(input);
+  assert.equal(missing.ok, false);
+  assert.equal(missing.total, undefined);
+  assert.equal(calcSegmentedLprInterest({ ...input, manualAnnualRate: ' ' }).ok, false);
+  const result = calcSegmentedLprInterest({ ...input, manualAnnualRate: '5.125' });
+  assert.equal(result.ok, true);
+  assert.equal(result.totalDays, 2);
+  assert.deepEqual(result.segments.map(x => [x.source, x.days, x.interest]), [
+    ['手填年利率', 1, 51.25],
+    ['央行基准', 1, 122.4],
+  ]);
+  assert.equal(result.segments[0].rateLabel, '5.125');
+  assert.equal(result.interest, 173.65);
+  assert.equal(calcSegmentedLprInterest({ ...input, manualAnnualRate: '0' }).segments[0].interest, 0);
+  const overflow = calcSegmentedLprInterest({ ...input, manualAnnualRate: '9'.repeat(307) });
+  assert.equal(overflow.ok, false);
+  assert.equal(overflow.total, undefined);
+});
+
+test('keeps the current-rate estimate and identifies dates beyond the last check', () => {
+  const input = { principal: 365000, startDate: '2026-11-28', endDate: '2026-11-29' };
+  const known = calcSegmentedLprInterest(input);
+  assert.equal(known.totalDays, 1);
+  assert.equal(known.interest, 30);
+  assert.equal(known.afterCheckedThrough, undefined);
+  const result = calcSegmentedLprInterest({ ...input, dayCountMethod: 'both', manualAnnualRate: '4' });
+  assert.equal(result.ok, true);
+  assert.equal(result.interest, 60);
+  assert.equal(result.afterCheckedThrough, true);
+  assert.equal(result.uncovered, undefined);
+  assert.equal(result.segments.reduce((total, item) => total + item.days, 0), result.totalDays);
+});
+
+test('validates leap dates without normalizing invalid dates into the next month', () => {
+  const input = { principal: 365000, dayCountMethod: 'both' };
+  assert.equal(calcSegmentedLprInterest({ ...input, startDate: '2024-02-29', endDate: '2024-02-29' }).totalDays, 1);
+  assert.equal(calcSegmentedLprInterest({ ...input, startDate: '2025-02-29', endDate: '2025-03-01' }).ok, false);
+  assert.equal(diffDays('2000-02-30', '2000-03-02'), 0);
 });
