@@ -1086,56 +1086,160 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function createMemoBuffer(storage, key, serialize = async task => task()) {
+      let text = '';
+      let saved = '';
+      let conflict = null;
+      let dirty = false;
+      let status = '已自动保存';
+      let revision = 0;
+
+      function reconcile(current) {
+        if (dirty && current !== saved && current !== text) {
+          conflict = current;
+          status = '检测到其他窗口更新，本稿未保存';
+        } else if (!dirty || current === text) {
+          text = saved = current;
+          dirty = false;
+          conflict = null;
+          status = '已同步';
+        }
+      }
+
+      function refresh() {
+        try {
+          reconcile(storage().getItem(key) ?? '');
+        } catch {
+          status = '无法读取本地备忘录';
+        }
+      }
+
+      function edit(value) {
+        revision++;
+        text = value;
+        dirty = text !== saved || conflict !== null;
+        if (conflict === null) status = dirty ? '保存中…' : '已自动保存';
+      }
+
+      async function save(useThisDraft = false) {
+        const confirmedOtherDraft = useThisDraft ? conflict : null;
+        const confirmedRevision = revision;
+        try {
+          return await serialize(() => {
+            if (useThisDraft && confirmedRevision !== revision) return false;
+            return commit(confirmedOtherDraft);
+          });
+        } catch {
+          status = '保存失败，草稿仍在当前窗口';
+          return false;
+        }
+      }
+
+      function commit(confirmedOtherDraft) {
+        if (!dirty) return true;
+        if (conflict !== null && confirmedOtherDraft === null) return false;
+        try {
+          const store = storage();
+          const current = store.getItem(key) ?? '';
+          const expected = confirmedOtherDraft ?? saved;
+          if (current !== expected) {
+            reconcile(current);
+            if (dirty) {
+              conflict = current;
+              status = '检测到其他窗口更新，本稿未保存';
+            }
+            return !dirty;
+          }
+          if (text !== current) store.setItem(key, text);
+          saved = text;
+          dirty = false;
+          conflict = null;
+          status = '已自动保存';
+          return true;
+        } catch {
+          status = '保存失败，草稿仍在当前窗口';
+          return false;
+        }
+      }
+
+      function useOtherDraft() {
+        const kept = text;
+        try {
+          text = saved = storage().getItem(key) ?? '';
+          revision++;
+          dirty = false;
+          conflict = null;
+          status = '已同步';
+        } catch {
+          status = '无法读取本地备忘录，草稿仍在当前窗口';
+          return null;
+        }
+        return kept;
+      }
+
+      function restoreDraft(value) {
+        edit(value);
+        if (dirty) {
+          conflict = saved;
+          status = '草稿已恢复，尚未保存';
+        }
+      }
+
+      return { snapshot: () => ({ text, dirty, conflict, status }), refresh, edit, save, useOtherDraft, restoreDraft };
+    }
+
+    // The pane unmounts when switching tools. Keep unsaved text in this
+    // window so that a temporary storage failure or conflict is recoverable.
+    const memoBuffer = createMemoBuffer(() => localStorage, STORAGE_KEYS.memo, async task => {
+      const locks = globalThis.navigator?.locks;
+      return locks ? locks.request(STORAGE_KEYS.memo, task) : task();
+    });
+    function guardUnsavedMemo(event) {
+      if (memoBuffer.snapshot().dirty) void memoBuffer.save();
+      if (memoBuffer.snapshot().dirty) {
+        event.preventDefault();
+        event.returnValue = true;
+      }
+    }
+
     function MemoPane() {
-      const [text, setText] = useState(() => readStorage(STORAGE_KEYS.memo, ''));
-      const [saveState, setSaveState] = useState('已自动保存');
+      const [view, setView] = useState(() => {
+        memoBuffer.refresh();
+        return memoBuffer.snapshot();
+      });
+      const { text, status: saveState, conflict, dirty } = view;
       const [copied, setCopied] = useState(false);
       const [undoText, setUndoText] = useState(null);
-      const latestTextRef = useRef(text);
-      const timerRef = useRef(null);
       const undoTimerRef = useRef(null);
 
-      const flushSave = useCallback(value => {
-        if (timerRef.current) {
-          clearTimeout(timerRef.current);
-          timerRef.current = null;
-        }
-        writeStorage(STORAGE_KEYS.memo, value);
-        setSaveState('已自动保存');
+      const flushSave = useCallback(async (useThisDraft = false) => {
+        await memoBuffer.save(useThisDraft);
+        setView(memoBuffer.snapshot());
       }, []);
 
-      const handleChange = e => {
-        const next = e.target.value;
-        setText(next);
-        latestTextRef.current = next;
-        setSaveState('保存中…');
-        if (timerRef.current) clearTimeout(timerRef.current);
-        timerRef.current = setTimeout(() => {
-          writeStorage(STORAGE_KEYS.memo, next);
-          setSaveState('已自动保存');
-          timerRef.current = null;
-        }, 200);
-      };
+      function handleChange(event) {
+        memoBuffer.edit(event.target.value);
+        setView(memoBuffer.snapshot());
+        void flushSave();
+      }
 
       useEffect(() => {
-        const onStorage = e => {
-          if (e.key === STORAGE_KEYS.memo) {
-            const next = e.newValue ?? '';
-            latestTextRef.current = next;
-            setText(next);
-            setSaveState('已同步');
-          }
+        const onStorage = async event => {
+          if (event.key !== STORAGE_KEYS.memo && event.key !== null) return;
+          memoBuffer.refresh();
+          // A storage event may arrive after we have already read its value.
+          // Save only if the buffer still has a draft based on that value.
+          const current = memoBuffer.snapshot();
+          if (current.dirty && current.conflict === null) await memoBuffer.save();
+          setView(memoBuffer.snapshot());
         };
-        const onBeforeUnload = () => flushSave(latestTextRef.current);
         window.addEventListener('storage', onStorage);
-        window.addEventListener('beforeunload', onBeforeUnload);
         return () => {
           window.removeEventListener('storage', onStorage);
-          window.removeEventListener('beforeunload', onBeforeUnload);
-          flushSave(latestTextRef.current);
-          if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+          void memoBuffer.save();
+          if (undoTimerRef.current !== null) clearTimeout(undoTimerRef.current);
         };
-      }, [flushSave]);
+      }, []);
 
       const handleCopy = async () => {
         if (!text) return;
@@ -1148,22 +1252,35 @@ window.__ModuleLoader__.load({
         }
       };
 
+      const offerUndo = (value, requireConfirmation = false) => {
+        setUndoText({ value, requireConfirmation });
+        if (undoTimerRef.current !== null) clearTimeout(undoTimerRef.current);
+        undoTimerRef.current = setTimeout(() => setUndoText(null), 6000);
+      };
+
       const handleClear = () => {
         if (!text) return;
-        setUndoText(text);
-        setText('');
-        latestTextRef.current = '';
-        flushSave('');
-        if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
-        undoTimerRef.current = setTimeout(() => setUndoText(null), 6000);
+        offerUndo(text);
+        memoBuffer.edit('');
+        flushSave();
       };
 
       const handleUndo = () => {
         if (undoText === null) return;
-        setText(undoText);
-        latestTextRef.current = undoText;
-        flushSave(undoText);
+        if (undoText.requireConfirmation) {
+          memoBuffer.restoreDraft(undoText.value);
+          setView(memoBuffer.snapshot());
+        } else {
+          memoBuffer.edit(undoText.value);
+          flushSave();
+        }
         setUndoText(null);
+      };
+
+      const handleUseOther = () => {
+        const draft = memoBuffer.useOtherDraft();
+        if (draft !== null) offerUndo(draft, true);
+        setView(memoBuffer.snapshot());
       };
 
       return h(
@@ -1173,22 +1290,31 @@ window.__ModuleLoader__.load({
           className: 'dsh-ft-memo-textarea',
           value: text,
           onChange: handleChange,
-          onBlur: () => flushSave(latestTextRef.current),
+          onBlur: () => flushSave(),
           placeholder: '随手记点事情，或直接粘贴文字到这里…\n所有内容会自动保存在本地浏览器中。',
           'aria-label': '临时备忘录',
         }),
         h(
           'div',
           { className: 'dsh-ft-memo-footer' },
-          h('span', null, `${saveState} · ${text.length} 字`),
+          h('span', { role: 'status' }, `${saveState} · ${text.length} 字`),
           h(
             'div',
             { className: 'dsh-ft-btn-row' },
+            conflict !== null && h('button', {
+              type: 'button', className: 'dsh-ft-small-btn', onClick: handleUseOther,
+            }, '采用已保存版'),
+            conflict !== null && h('button', {
+              type: 'button', className: 'dsh-ft-small-btn', onClick: () => flushSave(true),
+            }, '保存此稿'),
+            dirty && conflict === null && saveState.startsWith('保存失败') && h('button', {
+              type: 'button', className: 'dsh-ft-small-btn', onClick: () => flushSave(),
+            }, '重试保存'),
             undoText !== null && h('button', {
               type: 'button',
               className: 'dsh-ft-small-btn',
               onClick: handleUndo,
-            }, '撤销清空'),
+            }, undoText.requireConfirmation ? '恢复草稿' : '撤销清空'),
             h('button', {
               type: 'button',
               className: 'dsh-ft-small-btn',
@@ -2007,6 +2133,18 @@ window.__ModuleLoader__.load({
       const rootRef = useRef(null);
 
       useEffect(() => {
+        function saveHiddenMemo() {
+          if (document.visibilityState === 'hidden' && memoBuffer.snapshot().dirty) void memoBuffer.save();
+        }
+        window.addEventListener('beforeunload', guardUnsavedMemo);
+        document.addEventListener('visibilitychange', saveHiddenMemo);
+        return () => {
+          window.removeEventListener('beforeunload', guardUnsavedMemo);
+          document.removeEventListener('visibilitychange', saveHiddenMemo);
+        };
+      }, []);
+
+      useEffect(() => {
         if (document.getElementById(STYLE_ID)) return;
         const styleEl = document.createElement('style');
         styleEl.id = STYLE_ID;
@@ -2198,6 +2336,7 @@ window.__ModuleLoader__.load({
         }, FloatingToolsOverlay));
       },
       __test__: {
+        createMemoBuffer,
         evaluateExpression,
         formatDisplayNumber,
         smartParenToken,

@@ -37,6 +37,7 @@ function loadPluginFactory() {
 
 const plugin = loadPluginFactory();
 const {
+  createMemoBuffer,
   evaluateExpression,
   formatDisplayNumber,
   smartParenToken,
@@ -46,6 +47,93 @@ const {
   calcInterest,
   calcSegmentedLprInterest,
 } = plugin.__test__;
+
+test('memo keeps a failed draft and can retry without reporting a false save', async () => {
+  let value = 'saved';
+  let canWrite = false;
+  const store = {
+    getItem: () => value,
+    setItem: (_key, text) => {
+      if (!canWrite) throw new Error('quota');
+      value = text;
+    },
+  };
+  const memo = createMemoBuffer(() => store, 'fixture');
+  memo.refresh();
+  memo.edit('unsaved');
+  assert.equal(await memo.save(), false);
+  assert.equal(value, 'saved');
+  assert.equal(memo.snapshot().text, 'unsaved');
+  assert.match(memo.snapshot().status, /保存失败/);
+  canWrite = true;
+  assert.equal(await memo.save(), true);
+  assert.equal(value, 'unsaved');
+});
+
+test('memo stops old writes when another window changes storage, even before its event arrives', async () => {
+  let value = 'base';
+  const store = { getItem: () => value, setItem: (_key, text) => { value = text; } };
+  const tab = createMemoBuffer(() => store, 'fixture');
+  tab.refresh();
+  tab.edit('draft A');
+  value = 'saved B';
+  assert.equal(await tab.save(), false);
+  assert.equal(tab.snapshot().text, 'draft A');
+  assert.equal(tab.snapshot().conflict, 'saved B');
+  tab.refresh();
+  assert.equal(await tab.save(), false);
+  assert.equal(value, 'saved B');
+  value = 'saved C';
+  assert.equal(await tab.save(true), false);
+  assert.equal(tab.snapshot().conflict, 'saved C');
+  assert.equal(tab.useOtherDraft(), 'draft A');
+  assert.equal(tab.snapshot().text, 'saved C');
+  assert.equal(await tab.save(), true);
+  assert.equal(value, 'saved C');
+});
+
+test('memo serializes concurrent tab saves and restoring a draft never auto-overwrites the chosen saved version', async () => {
+  let value = 'base';
+  const store = { getItem: () => value, setItem: (_key, text) => { value = text; } };
+  let lock = Promise.resolve();
+  const serialize = task => { const next = lock.then(task); lock = next.then(() => {}); return next; };
+  const a = createMemoBuffer(() => store, 'fixture', serialize);
+  const b = createMemoBuffer(() => store, 'fixture', serialize);
+  a.refresh();
+  b.refresh();
+  a.edit('draft A');
+  b.edit('draft B');
+  assert.deepEqual(await Promise.all([a.save(), b.save()]), [true, false]);
+  assert.equal(value, 'draft A');
+  assert.equal(b.snapshot().text, 'draft B');
+  const backup = b.useOtherDraft();
+  assert.equal(backup, 'draft B');
+  b.restoreDraft(backup);
+  assert.equal(await b.save(), false);
+  assert.equal(value, 'draft A');
+  assert.equal(await b.save(true), true);
+  assert.equal(value, 'draft B');
+});
+
+test('memo cancels an overwrite approval when the user chooses another draft while waiting for the lock', async () => {
+  let value = 'base';
+  let release;
+  const store = { getItem: () => value, setItem: (_key, text) => { value = text; } };
+  const tab = createMemoBuffer(() => store, 'fixture', task => new Promise(resolve => {
+    release = () => resolve(task());
+  }));
+  tab.refresh();
+  tab.edit('draft A');
+  value = 'saved B';
+  tab.refresh();
+  const staleSave = tab.save(true);
+  tab.restoreDraft(tab.useOtherDraft());
+  release();
+  assert.equal(await staleSave, false);
+  assert.equal(value, 'saved B');
+  assert.equal(tab.snapshot().text, 'draft A');
+  assert.equal(tab.snapshot().dirty, true);
+});
 
 test('evaluateExpression handles basic arithmetic and precedence', () => {
   assert.equal(evaluateExpression('1 + 2 * 3').value, 7);
