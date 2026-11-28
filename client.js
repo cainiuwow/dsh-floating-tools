@@ -523,20 +523,15 @@ window.__ModuleLoader__.load({
   user-select: none;
 }
 
-.dsh-ft-dock[data-hidden="true"] {
-  opacity: 0;
-  pointer-events: none;
-  transform: translateX(12px);
-}
-
 .dsh-ft-dock-btn {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 2px;
-  width: 28px;
-  padding: 7px 2px;
+  width: 38px;
+  min-height: 48px;
+  padding: 8px 3px;
   border: none;
   border-radius: 8px;
   background: transparent;
@@ -551,19 +546,30 @@ window.__ModuleLoader__.load({
 }
 
 .dsh-ft-dock-label {
-  font-size: 10px;
-  line-height: 1.15;
+  font-size: 12px;
+  line-height: 1.4;
   writing-mode: vertical-rl;
-  letter-spacing: 1px;
+  letter-spacing: 2px;
+}
+
+.dsh-ft-todo-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+.dsh-ft-dock-btn:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary, #1E3A5F);
+  outline-offset: 1px;
 }
 
 .dsh-ft-panel {
   pointer-events: auto;
   position: absolute;
-  right: 0;
+  right: 56px;
   top: 50%;
   width: 368px;
-  max-width: calc(100vw - 24px);
+  max-width: calc(100vw - 80px);
   max-height: min(580px, calc(100vh - 40px));
   display: flex;
   flex-direction: column;
@@ -2069,9 +2075,10 @@ window.__ModuleLoader__.load({
           ref: rootRef,
           className: 'dsh-ft-root',
           'data-dsh-floating-tools': '',
-          onMouseEnter: handleMouseEnter,
           onMouseLeave: handleMouseLeave,
-          onFocusCapture: () => setFocused(true),
+          onFocusCapture: e => {
+            setFocused(!e.target.closest('[data-testid="dsh-ft-todo"]'));
+          },
           onBlurCapture: e => {
             if (!rootRef.current || !rootRef.current.contains(e.relatedTarget)) {
               setFocused(false);
@@ -2082,42 +2089,41 @@ window.__ModuleLoader__.load({
           'div',
           {
             className: 'dsh-ft-dock',
-            'data-hidden': isOpen ? 'true' : 'false',
             'data-testid': 'dsh-ft-dock',
-            title: '鼠标移入展开随手记与计算器',
           },
           h('button', {
             type: 'button',
             className: 'dsh-ft-dock-btn',
-            'aria-label': '打开备忘录',
-            onClick: () => {
-              selectTab('memo');
-              setHovered(true);
-            },
-          }, h(MemoIcon), h('span', { className: 'dsh-ft-dock-label' }, '备忘')),
+            'aria-label': '打开小工具',
+            'aria-expanded': isOpen,
+            title: '小工具：备忘、计算、法务',
+            onMouseEnter: handleMouseEnter,
+            onClick: () => setHovered(true),
+          }, h(CalcIcon), h('span', { className: 'dsh-ft-dock-label' }, '小工具')),
           h('button', {
             type: 'button',
             className: 'dsh-ft-dock-btn',
-            'aria-label': '打开计算器',
+            'data-testid': 'dsh-ft-todo',
+            'aria-label': '打开工作待办 TODO',
+            title: '打开工作待办 TODO',
+            onMouseEnter: () => { if (!pinned) setHovered(false); },
             onClick: () => {
-              selectTab('calc');
-              setHovered(true);
+              const openTodo = window.__lawyerPluginLinks?.openTodo;
+              if (typeof openTodo !== 'function') {
+                window.alert('工作待办尚未就绪，请刷新页面后重试。');
+                return;
+              }
+              handleCollapse();
+              openTodo();
             },
-          }, h(CalcIcon), h('span', { className: 'dsh-ft-dock-label' }, '计算')),
-          h('button', {
-            type: 'button',
-            className: 'dsh-ft-dock-btn',
-            'aria-label': '打开法务速算',
-            onClick: () => {
-              selectTab('legal');
-              setHovered(true);
-            },
-          }, h(ScaleIcon), h('span', { className: 'dsh-ft-dock-label' }, '法务'))
+          }, h('span', { 'aria-hidden': 'true', style: { fontSize: 20, lineHeight: 1 } }, '☑'),
+          h('span', { className: 'dsh-ft-todo-label' }, 'TODO'))
         ),
         h(
           'aside',
           {
             className: 'dsh-ft-panel',
+            onMouseEnter: handleMouseEnter,
             'data-open': isOpen ? 'true' : 'false',
             'data-testid': 'dsh-ft-panel',
             'aria-label': '右侧浮动工具箱',
