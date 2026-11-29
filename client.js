@@ -182,6 +182,14 @@ window.__ModuleLoader__.load({
       return Number.isFinite(num) && num >= 0 ? num : NaN;
     }
 
+    function parseNonNegativeNumber(raw, { integer = false } = {}) {
+      const cleaned = String(raw ?? '').trim();
+      if (!cleaned) return 0;
+      const num = Number(cleaned);
+      if (!Number.isFinite(num) || num < 0) return NaN;
+      return integer ? Math.floor(num) : num;
+    }
+
     function round2(num) {
       return Math.round((num + Number.EPSILON) * 100) / 100;
     }
@@ -1203,7 +1211,11 @@ window.__ModuleLoader__.load({
         }
       }
 
-      return { snapshot: () => ({ text, dirty, conflict, status }), refresh, edit, save, useOtherDraft, restoreDraft };
+      function flushSync() {
+        return commit(null);
+      }
+
+      return { snapshot: () => ({ text, dirty, conflict, status }), refresh, edit, save, flushSync, useOtherDraft, restoreDraft };
     }
 
     // The pane unmounts when switching tools. Keep unsaved text in this
@@ -1212,9 +1224,9 @@ window.__ModuleLoader__.load({
       const locks = globalThis.navigator?.locks;
       return locks ? locks.request(STORAGE_KEYS.memo, task) : task();
     });
-    function guardUnsavedMemo(event) {
-      if (memoBuffer.snapshot().dirty) void memoBuffer.save();
-      if (memoBuffer.snapshot().dirty) {
+    function guardUnsavedMemo(event, buffer = memoBuffer) {
+      if (buffer.snapshot().dirty) buffer.flushSync();
+      if (buffer.snapshot().dirty) {
         event.preventDefault();
         event.returnValue = true;
       }
@@ -1226,13 +1238,15 @@ window.__ModuleLoader__.load({
         return memoBuffer.snapshot();
       });
       const { text, status: saveState, conflict, dirty } = view;
-      const [copied, setCopied] = useState(false);
+      const [copyState, setCopyState] = useState('idle');
       const [undoText, setUndoText] = useState(null);
+      const mountedRef = useRef(true);
       const undoTimerRef = useRef(null);
+      const copyTimerRef = useRef(null);
 
       const flushSave = useCallback(async (useThisDraft = false) => {
         await memoBuffer.save(useThisDraft);
-        setView(memoBuffer.snapshot());
+        if (mountedRef.current) setView(memoBuffer.snapshot());
       }, []);
 
       function handleChange(event) {
@@ -1242,6 +1256,7 @@ window.__ModuleLoader__.load({
       }
 
       useEffect(() => {
+        mountedRef.current = true;
         const onStorage = async event => {
           if (event.key !== STORAGE_KEYS.memo && event.key !== null) return;
           memoBuffer.refresh();
@@ -1249,13 +1264,15 @@ window.__ModuleLoader__.load({
           // Save only if the buffer still has a draft based on that value.
           const current = memoBuffer.snapshot();
           if (current.dirty && current.conflict === null) await memoBuffer.save();
-          setView(memoBuffer.snapshot());
+          if (mountedRef.current) setView(memoBuffer.snapshot());
         };
         window.addEventListener('storage', onStorage);
         return () => {
+          mountedRef.current = false;
           window.removeEventListener('storage', onStorage);
           void memoBuffer.save();
           if (undoTimerRef.current !== null) clearTimeout(undoTimerRef.current);
+          if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
         };
       }, []);
 
@@ -1263,24 +1280,32 @@ window.__ModuleLoader__.load({
         if (!text) return;
         try {
           await navigator.clipboard.writeText(text);
-          setCopied(true);
-          setTimeout(() => setCopied(false), 1600);
+          if (!mountedRef.current) return;
+          setCopyState('ok');
         } catch {
-          /* Clipboard may be unavailable in restricted contexts. */
+          if (!mountedRef.current) return;
+          setCopyState('error');
         }
+        if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => {
+          if (mountedRef.current) setCopyState('idle');
+        }, 1600);
       };
 
       const offerUndo = (value, requireConfirmation = false) => {
         setUndoText({ value, requireConfirmation });
         if (undoTimerRef.current !== null) clearTimeout(undoTimerRef.current);
-        undoTimerRef.current = setTimeout(() => setUndoText(null), 6000);
+        undoTimerRef.current = setTimeout(() => {
+          if (mountedRef.current) setUndoText(null);
+        }, 6000);
       };
 
       const handleClear = () => {
         if (!text) return;
         offerUndo(text);
         memoBuffer.edit('');
-        flushSave();
+        setView(memoBuffer.snapshot());
+        void flushSave();
       };
 
       const handleUndo = () => {
@@ -1290,7 +1315,8 @@ window.__ModuleLoader__.load({
           setView(memoBuffer.snapshot());
         } else {
           memoBuffer.edit(undoText.value);
-          flushSave();
+          setView(memoBuffer.snapshot());
+          void flushSave();
         }
         setUndoText(null);
       };
@@ -1338,7 +1364,7 @@ window.__ModuleLoader__.load({
               className: 'dsh-ft-small-btn',
               disabled: !text,
               onClick: handleCopy,
-            }, copied ? '已复制 ✓' : '复制'),
+            }, copyState === 'ok' ? '已复制 ✓' : copyState === 'error' ? '复制失败' : '复制'),
             h('button', {
               type: 'button',
               className: 'dsh-ft-small-btn',
@@ -1354,7 +1380,9 @@ window.__ModuleLoader__.load({
       const [expr, setExpr] = useState('');
       const [committedResult, setCommittedResult] = useState('');
       const [errorMsg, setErrorMsg] = useState('');
-      const [copied, setCopied] = useState(false);
+      const [copyState, setCopyState] = useState('idle');
+      const mountedRef = useRef(true);
+      const copyTimerRef = useRef(null);
       const [history, setHistory] = useState(() => {
         try {
           const parsed = JSON.parse(readStorage(STORAGE_KEYS.calcHistory, '[]'));
@@ -1364,6 +1392,14 @@ window.__ModuleLoader__.load({
         }
       });
       const inputRef = useRef(null);
+
+      useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+          mountedRef.current = false;
+          if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+        };
+      }, []);
 
       const liveEval = useMemo(() => {
         if (!expr.trim()) return null;
@@ -1421,11 +1457,16 @@ window.__ModuleLoader__.load({
         const valueToCopy = rawCopyValue || '0';
         try {
           await navigator.clipboard.writeText(valueToCopy);
-          setCopied(true);
-          setTimeout(() => setCopied(false), 1500);
+          if (!mountedRef.current) return;
+          setCopyState('ok');
         } catch {
-          /* Ignore clipboard failure */
+          if (!mountedRef.current) return;
+          setCopyState('error');
         }
+        if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => {
+          if (mountedRef.current) setCopyState('idle');
+        }, 1500);
       };
 
       const handleKeyDown = e => {
@@ -1488,7 +1529,7 @@ window.__ModuleLoader__.load({
               className: 'dsh-ft-small-btn',
               onClick: handleCopyResult,
               title: '复制当前计算结果',
-            }, copied ? '已复制 ✓' : '复制结果'),
+            }, copyState === 'ok' ? '已复制 ✓' : copyState === 'error' ? '复制失败' : '复制结果'),
             h('div', { className: 'dsh-ft-calc-result', 'data-testid': 'dsh-ft-calc-result' }, displayValue)
           ),
           errorMsg && h('div', { className: 'dsh-ft-calc-error', role: 'alert' }, errorMsg)
@@ -1547,7 +1588,17 @@ window.__ModuleLoader__.load({
         const saved = readStorage(STORAGE_KEYS.legalSubTab, 'litigation');
         return ['litigation', 'arbitration', 'interest'].includes(saved) ? saved : 'litigation';
       });
-      const [copied, setCopied] = useState(false);
+      const [copyState, setCopyState] = useState('idle');
+      const mountedRef = useRef(true);
+      const copyTimerRef = useRef(null);
+
+      useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+          mountedRef.current = false;
+          if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+        };
+      }, []);
 
       // 诉讼费状态
       const [caseType, setCaseType] = useState('property');
@@ -1579,18 +1630,23 @@ window.__ModuleLoader__.load({
       const switchSubTab = next => {
         setSubTab(next);
         writeStorage(STORAGE_KEYS.legalSubTab, next);
-        setCopied(false);
+        setCopyState('idle');
       };
 
       const copyText = async text => {
         if (!text) return;
         try {
           await navigator.clipboard.writeText(text);
-          setCopied(true);
-          setTimeout(() => setCopied(false), 1500);
+          if (!mountedRef.current) return;
+          setCopyState('ok');
         } catch {
-          /* Ignore clipboard failure */
+          if (!mountedRef.current) return;
+          setCopyState('error');
         }
+        if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => {
+          if (mountedRef.current) setCopyState('idle');
+        }, 1500);
       };
 
       const litAmount = parseMoney(litAmountStr);
@@ -1614,18 +1670,19 @@ window.__ModuleLoader__.load({
       }, [arbAmount, handlingRatio]);
 
       const principal = parseMoney(principalStr);
-      const days = useMemo(() => {
-        const parsed = Number(daysStr);
-        return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 0;
-      }, [daysStr]);
-      const rate = useMemo(() => {
-        const parsed = Number(rateStr);
-        return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
-      }, [rateStr]);
+      const days = useMemo(() => parseNonNegativeNumber(daysStr, { integer: true }), [daysStr]);
+      const rate = useMemo(() => parseNonNegativeNumber(rateStr), [rateStr]);
       const lprMultiplier = useMemo(() => {
         const parsed = Number(lprMultiplierStr);
         return Number.isFinite(parsed) && parsed > 0 ? parsed : NaN;
       }, [lprMultiplierStr]);
+
+      const interestInputError = useMemo(() => {
+        if (Number.isNaN(principal)) return '请输入有效本金';
+        if (Number.isNaN(days)) return '请输入有效的非负计息天数';
+        if (interestMode === 'general' && Number.isNaN(rate)) return '请输入有效的非负利率数值';
+        return '';
+      }, [interestMode, principal, days, rate]);
 
       const dateOrderError = useMemo(() => {
         if (!startDate || !endDate) return '';
@@ -1651,7 +1708,7 @@ window.__ModuleLoader__.load({
 
       const intRes = useMemo(() => {
         if (interestMode === 'lpr') return null;
-        if (Number.isNaN(principal)) return null;
+        if (interestInputError) return null;
         return calcInterest({
           mode: interestMode,
           principal,
@@ -1660,7 +1717,7 @@ window.__ModuleLoader__.load({
           rateUnit,
           yearBasis,
         });
-      }, [interestMode, principal, days, rate, rateUnit, yearBasis]);
+      }, [interestMode, interestInputError, principal, days, rate, rateUnit, yearBasis]);
 
       const syncDateDays = (nextStart, nextEnd, nextMethod = dayCountMethod) => {
         if (nextStart && nextEnd) {
@@ -1820,7 +1877,7 @@ window.__ModuleLoader__.load({
             litRes.note && h('div', { className: 'dsh-ft-hint' }, litRes.note),
             h('div', { className: 'dsh-ft-btn-row', style: { justifyContent: 'flex-end' } },
               h('button', { type: 'button', className: 'dsh-ft-small-btn', onClick: () => setLitAmountStr('') }, '重置'),
-              h('button', { type: 'button', className: 'dsh-ft-small-btn', onClick: () => copyText(buildLitCopy()) }, copied ? '已复制 ✓' : '复制明细')
+              h('button', { type: 'button', className: 'dsh-ft-small-btn', onClick: () => copyText(buildLitCopy()) }, copyState === 'ok' ? '已复制 ✓' : copyState === 'error' ? '复制失败' : '复制明细')
             )
           ) : h('div', { className: 'dsh-ft-calc-error' }, '请输入有效金额'),
           h('div', { className: 'dsh-ft-hint' }, '依据国务院《诉讼费用交纳办法》测算，结果仅供参考。')
@@ -1871,7 +1928,7 @@ window.__ModuleLoader__.load({
             ),
             h('div', { className: 'dsh-ft-btn-row', style: { justifyContent: 'flex-end' } },
               h('button', { type: 'button', className: 'dsh-ft-small-btn', onClick: () => setArbAmountStr('') }, '重置'),
-              h('button', { type: 'button', className: 'dsh-ft-small-btn', onClick: () => copyText(buildArbCopy()) }, copied ? '已复制 ✓' : '复制明细')
+              h('button', { type: 'button', className: 'dsh-ft-small-btn', onClick: () => copyText(buildArbCopy()) }, copyState === 'ok' ? '已复制 ✓' : copyState === 'error' ? '复制失败' : '复制明细')
             )
           ) : h('div', { className: 'dsh-ft-calc-error' }, '请输入有效金额'),
           h('div', { className: 'dsh-ft-hint' }, '按国务院《仲裁委员会仲裁收费办法》基准测算；北仲、深国仲、贸仲等机构具体收费以立案通知为准。')
@@ -2129,7 +2186,7 @@ window.__ModuleLoader__.load({
                       setManualAnnualRate('');
                     },
                   }, '重置'),
-                  h('button', { type: 'button', className: 'dsh-ft-small-btn', onClick: () => copyText(buildIntCopy()) }, copied ? '已复制 ✓' : '复制明细')
+                  h('button', { type: 'button', className: 'dsh-ft-small-btn', onClick: () => copyText(buildIntCopy()) }, copyState === 'ok' ? '已复制 ✓' : copyState === 'error' ? '复制失败' : '复制明细')
                 )
               )
               : (lprRes?.error
@@ -2157,9 +2214,9 @@ window.__ModuleLoader__.load({
                     setDaysStr('');
                   },
                 }, '重置'),
-                h('button', { type: 'button', className: 'dsh-ft-small-btn', onClick: () => copyText(buildIntCopy()) }, copied ? '已复制 ✓' : '复制算式')
+                h('button', { type: 'button', className: 'dsh-ft-small-btn', onClick: () => copyText(buildIntCopy()) }, copyState === 'ok' ? '已复制 ✓' : copyState === 'error' ? '复制失败' : '复制算式')
               )
-            ) : h('div', { className: 'dsh-ft-calc-error' }, '请输入有效本金'))
+            ) : h('div', { className: 'dsh-ft-calc-error', role: 'alert' }, interestInputError || '请输入有效本金'))
         )
       );
     }
@@ -2381,6 +2438,8 @@ window.__ModuleLoader__.load({
       },
       __test__: {
         createMemoBuffer,
+        guardUnsavedMemo,
+        parseNonNegativeNumber,
         evaluateExpression,
         formatDisplayNumber,
         smartParenToken,

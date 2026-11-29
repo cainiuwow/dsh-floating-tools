@@ -38,6 +38,8 @@ function loadPluginFactory() {
 const plugin = loadPluginFactory();
 const {
   createMemoBuffer,
+  guardUnsavedMemo,
+  parseNonNegativeNumber,
   evaluateExpression,
   formatDisplayNumber,
   smartParenToken,
@@ -348,4 +350,54 @@ test('validates leap dates without normalizing invalid dates into the next month
   assert.equal(calcSegmentedLprInterest({ ...input, startDate: '2024-02-29', endDate: '2024-02-29' }).totalDays, 1);
   assert.equal(calcSegmentedLprInterest({ ...input, startDate: '2025-02-29', endDate: '2025-03-01' }).ok, false);
   assert.equal(diffDays('2000-02-30', '2000-03-02'), 0);
+});
+
+test('guardUnsavedMemo flushes synchronously when safe and blocks unload on conflict or write failure', () => {
+  let value = 'base';
+  let writable = true;
+  const store = {
+    getItem: () => value,
+    setItem: (_k, text) => {
+      if (!writable) throw new Error('quota');
+      value = text;
+    },
+  };
+  // Async lock serializer simulates navigator.locks.request
+  const memo = createMemoBuffer(() => store, 'fixture', task => Promise.resolve().then(task));
+  memo.refresh();
+  memo.edit('clean draft');
+  let prevented = false;
+  guardUnsavedMemo({ preventDefault() { prevented = true; } }, memo);
+  assert.equal(prevented, false);
+  assert.equal(value, 'clean draft');
+  assert.equal(memo.snapshot().dirty, false);
+
+  // When storage fails, unload must be guarded
+  writable = false;
+  memo.edit('unsaved draft');
+  prevented = false;
+  const evtFail = { preventDefault() { prevented = true; } };
+  guardUnsavedMemo(evtFail, memo);
+  assert.equal(prevented, true);
+  assert.equal(evtFail.returnValue, true);
+  assert.equal(memo.snapshot().dirty, true);
+
+  // When another tab changed storage, flushSync must not overwrite and must guard unload
+  writable = true;
+  value = 'other tab';
+  prevented = false;
+  const evtConflict = { preventDefault() { prevented = true; } };
+  guardUnsavedMemo(evtConflict, memo);
+  assert.equal(prevented, true);
+  assert.equal(value, 'other tab');
+  assert.equal(memo.snapshot().conflict, 'other tab');
+});
+
+test('parseNonNegativeNumber rejects negative and malformed inputs instead of silently coercing to zero', () => {
+  assert.equal(parseNonNegativeNumber(''), 0);
+  assert.equal(parseNonNegativeNumber(' 30.9 ', { integer: true }), 30);
+  assert.equal(parseNonNegativeNumber('3.25'), 3.25);
+  assert.ok(Number.isNaN(parseNonNegativeNumber('-5', { integer: true })));
+  assert.ok(Number.isNaN(parseNonNegativeNumber('-0.1')));
+  assert.ok(Number.isNaN(parseNonNegativeNumber('abc')));
 });
