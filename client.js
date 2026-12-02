@@ -1112,13 +1112,65 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function createMemoBuffer(storage, key, serialize = async task => task()) {
+    function createMemoBuffer(storage, key, serialize = async task => task(), {
+      draftStorage,
+      canFlushSync = () => true,
+    } = {}) {
+      const draftKey = key + '.draft';
       let text = '';
       let saved = '';
       let conflict = null;
       let dirty = false;
       let status = '已自动保存';
       let revision = 0;
+      let hydrated = false;
+      let checkpointValue = null;
+
+      function hydrate() {
+        if (hydrated) return;
+        hydrated = true;
+        try {
+          const raw = draftStorage?.().getItem(draftKey) ?? null;
+          const draft = JSON.parse(raw);
+          if (typeof draft?.text !== 'string' || typeof draft.saved !== 'string'
+            || !(draft.conflict === null || typeof draft.conflict === 'string')) return;
+          checkpointValue = raw;
+          ({ text, saved, conflict } = draft);
+          dirty = text !== saved || conflict !== null;
+          if (dirty) status = '草稿已恢复，尚未保存';
+        } catch {
+          // The shared memo remains usable when tab storage is unavailable.
+        }
+      }
+
+      function checkpoint(replace = false) {
+        if (!draftStorage) return false;
+        try {
+          const store = draftStorage();
+          const current = store.getItem(draftKey);
+          if (!dirty) {
+            // A pending save from an unloaded instance must leave a newer draft alone.
+            if (checkpointValue !== null && current === checkpointValue) store.removeItem(draftKey);
+            checkpointValue = null;
+            return true;
+          }
+          const next = JSON.stringify({ text, saved, conflict });
+          if (!replace && checkpointValue !== null && current !== checkpointValue && current !== next) return false;
+          if (current !== next) store.setItem(draftKey, next);
+          checkpointValue = next;
+          return true;
+        } catch {
+          return false;
+        }
+      }
+
+      function superseded() {
+        try {
+          return checkpointValue !== null && draftStorage().getItem(draftKey) !== checkpointValue;
+        } catch {
+          return false;
+        }
+      }
 
       function reconcile(current) {
         if (dirty && current !== saved && current !== text) {
@@ -1133,18 +1185,22 @@ window.__ModuleLoader__.load({
       }
 
       function refresh() {
+        hydrate();
         try {
           reconcile(storage().getItem(key) ?? '');
+          checkpoint();
         } catch {
           status = '无法读取本地备忘录';
         }
       }
 
       function edit(value) {
+        hydrate();
         revision++;
         text = value;
         dirty = text !== saved || conflict !== null;
         if (conflict === null) status = dirty ? '保存中…' : '已自动保存';
+        checkpoint(true);
       }
 
       async function save(useThisDraft = false) {
@@ -1163,6 +1219,7 @@ window.__ModuleLoader__.load({
 
       function commit(confirmedOtherDraft) {
         if (!dirty) return true;
+        if (superseded()) return false;
         if (conflict !== null && confirmedOtherDraft === null) return false;
         try {
           const store = storage();
@@ -1174,6 +1231,7 @@ window.__ModuleLoader__.load({
               conflict = current;
               status = '检测到其他窗口更新，本稿未保存';
             }
+            checkpoint();
             return !dirty;
           }
           if (text !== current) store.setItem(key, text);
@@ -1181,6 +1239,7 @@ window.__ModuleLoader__.load({
           dirty = false;
           conflict = null;
           status = '已自动保存';
+          checkpoint();
           return true;
         } catch {
           status = '保存失败，草稿仍在当前窗口';
@@ -1196,6 +1255,7 @@ window.__ModuleLoader__.load({
           dirty = false;
           conflict = null;
           status = '已同步';
+          checkpoint();
         } catch {
           status = '无法读取本地备忘录，草稿仍在当前窗口';
           return null;
@@ -1208,25 +1268,24 @@ window.__ModuleLoader__.load({
         if (dirty) {
           conflict = saved;
           status = '草稿已恢复，尚未保存';
+          checkpoint();
         }
       }
 
-      function flushSync() {
-        return commit(null);
+      function preserveOnUnload() {
+        return !dirty || checkpoint() || (canFlushSync() && commit(null));
       }
 
-      return { snapshot: () => ({ text, dirty, conflict, status }), refresh, edit, save, flushSync, useOtherDraft, restoreDraft };
+      return { snapshot: () => ({ text, dirty, conflict, status }), refresh, edit, save, preserveOnUnload, useOtherDraft, restoreDraft };
     }
 
-    // The pane unmounts when switching tools. Keep unsaved text in this
-    // window so that a temporary storage failure or conflict is recoverable.
+    // Keep pending edits in this tab across a remount or reload.
     const memoBuffer = createMemoBuffer(() => localStorage, STORAGE_KEYS.memo, async task => {
       const locks = globalThis.navigator?.locks;
       return locks ? locks.request(STORAGE_KEYS.memo, task) : task();
-    });
+    }, { draftStorage: () => sessionStorage, canFlushSync: () => !globalThis.navigator?.locks });
     function guardUnsavedMemo(event, buffer = memoBuffer) {
-      if (buffer.snapshot().dirty) buffer.flushSync();
-      if (buffer.snapshot().dirty) {
+      if (!buffer.preserveOnUnload()) {
         event.preventDefault();
         event.returnValue = true;
       }
@@ -1257,6 +1316,8 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         mountedRef.current = true;
+        const restored = memoBuffer.snapshot();
+        if (restored.dirty && restored.conflict === null) void flushSave();
         const onStorage = async event => {
           if (event.key !== STORAGE_KEYS.memo && event.key !== null) return;
           memoBuffer.refresh();
@@ -1274,7 +1335,7 @@ window.__ModuleLoader__.load({
           if (undoTimerRef.current !== null) clearTimeout(undoTimerRef.current);
           if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
         };
-      }, []);
+      }, [flushSave]);
 
       const handleCopy = async () => {
         if (!text) return;
@@ -2229,6 +2290,7 @@ window.__ModuleLoader__.load({
     const ALL_TOOL_TABS = TOOL_TABS.map(tab => tab.id);
 
     function FloatingToolsOverlay({ openTodo: onOpenTodo, enabledTabs = ALL_TOOL_TABS, showTodo = true } = {}) {
+      const visible = enabledTabs.length > 0 || showTodo;
       const [activeTab, setActiveTab] = useState(() => {
         const saved = readStorage(STORAGE_KEYS.tab, 'memo');
         return ALL_TOOL_TABS.includes(saved) ? saved : 'memo';
@@ -2253,7 +2315,7 @@ window.__ModuleLoader__.load({
       }, []);
 
       useEffect(() => {
-        if (document.getElementById(STYLE_ID)) return;
+        if (!visible || document.getElementById(STYLE_ID)) return;
         const styleEl = document.createElement('style');
         styleEl.id = STYLE_ID;
         styleEl.textContent = CSS_TEXT;
@@ -2261,7 +2323,7 @@ window.__ModuleLoader__.load({
         return () => {
           styleEl.remove();
         };
-      }, []);
+      }, [visible]);
 
       const tabs = TOOL_TABS.filter(tab => enabledTabs.includes(tab.id));
       const selectedTab = tabs.find(tab => tab.id === activeTab) ?? tabs[0];
@@ -2316,6 +2378,8 @@ window.__ModuleLoader__.load({
       useEffect(() => () => {
         if (leaveTimerRef.current) clearTimeout(leaveTimerRef.current);
       }, []);
+
+      if (!visible) return null;
 
       return h(
         'div',

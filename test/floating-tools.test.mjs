@@ -137,6 +137,74 @@ test('memo cancels an overwrite approval when the user chooses another draft whi
   assert.equal(tab.snapshot().dirty, true);
 });
 
+function fakeStorage() {
+  const values = new Map();
+  return {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key),
+  };
+}
+
+test('a pending draft survives a reload in its own tab and still requires conflict confirmation', async () => {
+  const shared = fakeStorage();
+  const tab = fakeStorage();
+  const open = () => createMemoBuffer(() => shared, 'memo', undefined, { draftStorage: () => tab });
+  shared.setItem('memo', 'previous');
+  const before = open();
+  before.refresh();
+  before.edit('draft in this tab');
+  shared.setItem('memo', 'change in a different tab');
+  assert.equal(await before.save(), false);
+  assert.equal(before.preserveOnUnload(), true);
+  const after = open();
+  after.refresh();
+  assert.equal(after.snapshot().text, 'draft in this tab');
+  assert.equal(after.snapshot().conflict, 'change in a different tab');
+  assert.equal(await after.save(), false);
+  assert.equal(shared.getItem('memo'), 'change in a different tab');
+  assert.equal(await after.save(true), true);
+  assert.equal(shared.getItem('memo'), 'draft in this tab');
+  assert.equal(tab.getItem('memo.draft'), null);
+});
+
+test('an unloaded instance waiting for the lock leaves a newer tab draft alone', async () => {
+  const shared = fakeStorage();
+  const tab = fakeStorage();
+  const options = { draftStorage: () => tab };
+  let release;
+  const before = createMemoBuffer(() => shared, 'memo', task => new Promise(resolve => {
+    release = () => resolve(task());
+  }), options);
+  before.refresh();
+  before.edit('old text');
+  const pending = before.save();
+  const after = createMemoBuffer(() => shared, 'memo', undefined, options);
+  after.refresh();
+  after.edit('new text');
+  release();
+  assert.equal(await pending, false);
+  assert.equal(shared.getItem('memo'), null);
+  assert.equal(JSON.parse(tab.getItem('memo.draft')).text, 'new text');
+  assert.equal(await after.save(), true);
+  assert.equal(shared.getItem('memo'), 'new text');
+});
+
+test('when tab storage is unavailable, unload cannot bypass the shared save lock', () => {
+  const shared = fakeStorage();
+  const memo = createMemoBuffer(() => shared, 'memo', undefined, {
+    draftStorage: () => { throw new Error('storage denied'); },
+    canFlushSync: () => false,
+  });
+  memo.refresh();
+  memo.edit('pending');
+  let blocked = false;
+  guardUnsavedMemo({ preventDefault() { blocked = true; } }, memo);
+  assert.equal(blocked, true);
+  assert.equal(shared.getItem('memo'), null);
+  assert.equal(memo.snapshot().text, 'pending');
+});
+
 test('evaluateExpression handles basic arithmetic and precedence', () => {
   assert.equal(evaluateExpression('1 + 2 * 3').value, 7);
   assert.equal(evaluateExpression('(1 + 2) * 3').value, 9);
