@@ -2221,10 +2221,17 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function FloatingToolsOverlay() {
+    const TOOL_TABS = [
+      { id: 'memo', label: '备忘', icon: MemoIcon, pane: MemoPane },
+      { id: 'calc', label: '计算', icon: CalcIcon, pane: CalculatorPane },
+      { id: 'legal', label: '法务', icon: ScaleIcon, pane: LegalCalcPane },
+    ];
+    const ALL_TOOL_TABS = TOOL_TABS.map(tab => tab.id);
+
+    function FloatingToolsOverlay({ openTodo: onOpenTodo, enabledTabs = ALL_TOOL_TABS, showTodo = true } = {}) {
       const [activeTab, setActiveTab] = useState(() => {
         const saved = readStorage(STORAGE_KEYS.tab, 'memo');
-        return ['memo', 'calc', 'legal'].includes(saved) ? saved : 'memo';
+        return ALL_TOOL_TABS.includes(saved) ? saved : 'memo';
       });
       const [pinned, setPinned] = useState(() => readStorage(STORAGE_KEYS.pinned, 'false') === 'true');
       const [hovered, setHovered] = useState(false);
@@ -2256,7 +2263,9 @@ window.__ModuleLoader__.load({
         };
       }, []);
 
-      const isOpen = hovered || pinned || focused;
+      const tabs = TOOL_TABS.filter(tab => enabledTabs.includes(tab.id));
+      const selectedTab = tabs.find(tab => tab.id === activeTab) ?? tabs[0];
+      const isOpen = Boolean(selectedTab) && (hovered || pinned || focused);
 
       const selectTab = next => {
         setActiveTab(next);
@@ -2330,16 +2339,16 @@ window.__ModuleLoader__.load({
             className: 'dsh-ft-dock',
             'data-testid': 'dsh-ft-dock',
           },
-          h('button', {
+          selectedTab && h('button', {
             type: 'button',
             className: 'dsh-ft-dock-btn',
             'aria-label': '打开小工具',
             'aria-expanded': isOpen,
-            title: '小工具：备忘、计算、法务',
+            title: '小工具：' + tabs.map(tab => tab.label).join('、'),
             onMouseEnter: handleMouseEnter,
             onClick: () => setHovered(true),
           }, h(CalcIcon), h('span', { className: 'dsh-ft-dock-label' }, '小工具')),
-          h('button', {
+          showTodo && h('button', {
             type: 'button',
             className: 'dsh-ft-dock-btn',
             'data-testid': 'dsh-ft-todo',
@@ -2347,7 +2356,7 @@ window.__ModuleLoader__.load({
             title: '打开工作待办 TODO',
             onMouseEnter: () => { if (!pinned) setHovered(false); },
             onClick: () => {
-              const openTodo = window.__lawyerPluginLinks?.openTodo;
+              const openTodo = onOpenTodo ?? window.__lawyerPluginLinks?.openTodo;
               if (typeof openTodo !== 'function') {
                 window.alert('工作待办尚未就绪，请刷新页面后重试。');
                 return;
@@ -2358,7 +2367,7 @@ window.__ModuleLoader__.load({
           }, h('span', { 'aria-hidden': 'true', style: { fontSize: 20, lineHeight: 1 } }, '☑'),
           h('span', { className: 'dsh-ft-todo-label' }, 'TODO'))
         ),
-        h(
+        selectedTab && h(
           'aside',
           {
             className: 'dsh-ft-panel',
@@ -2373,30 +2382,15 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { className: 'dsh-ft-tabs', role: 'tablist' },
-              h('button', {
+              tabs.map(({ id, label, icon }) => h('button', {
+                key: id,
                 type: 'button',
                 role: 'tab',
-                'aria-selected': activeTab === 'memo',
+                'aria-selected': selectedTab.id === id,
                 className: 'dsh-ft-tab',
-                'data-active': activeTab === 'memo' ? 'true' : 'false',
-                onClick: () => selectTab('memo'),
-              }, h(MemoIcon), '备忘'),
-              h('button', {
-                type: 'button',
-                role: 'tab',
-                'aria-selected': activeTab === 'calc',
-                className: 'dsh-ft-tab',
-                'data-active': activeTab === 'calc' ? 'true' : 'false',
-                onClick: () => selectTab('calc'),
-              }, h(CalcIcon), '计算'),
-              h('button', {
-                type: 'button',
-                role: 'tab',
-                'aria-selected': activeTab === 'legal',
-                className: 'dsh-ft-tab',
-                'data-active': activeTab === 'legal' ? 'true' : 'false',
-                onClick: () => selectTab('legal'),
-              }, h(ScaleIcon), '法务')
+                'data-active': selectedTab.id === id ? 'true' : 'false',
+                onClick: () => selectTab(id),
+              }, h(icon), label))
             ),
             h(
               'div',
@@ -2418,11 +2412,7 @@ window.__ModuleLoader__.load({
               }, '收起')
             )
           ),
-          activeTab === 'memo'
-            ? h(MemoPane)
-            : activeTab === 'calc'
-              ? h(CalculatorPane)
-              : h(LegalCalcPane)
+          h(selectedTab.pane)
         )
       );
     }
