@@ -1,41 +1,7 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { loadClient } from './load-client.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const clientPath = path.resolve(__dirname, '../client.js');
-
-function loadPluginFactory() {
-  let loaded = null;
-  globalThis.window = {
-    __ModuleLoader__: {
-      load(entry) {
-        loaded = entry;
-      },
-    },
-  };
-  const source = fs.readFileSync(clientPath, 'utf8');
-  // Execute the module loader registration in-process with a stubbed React require.
-  const fn = new Function(source);
-  fn();
-  assert.ok(loaded, 'client.js should register via window.__ModuleLoader__.load');
-  const stubReact = {
-    createElement: () => null,
-    useCallback: fn => fn,
-    useEffect: () => {},
-    useMemo: fn => fn(),
-    useRef: v => ({ current: v }),
-    useState: v => [typeof v === 'function' ? v() : v, () => {}],
-  };
-  return loaded.factory(id => {
-    if (id === 'react') return stubReact;
-    throw new Error(`Unexpected require: ${id}`);
-  });
-}
-
-const plugin = loadPluginFactory();
 const {
   createMemoBuffer,
   guardUnsavedMemo,
@@ -48,7 +14,7 @@ const {
   diffDays,
   calcInterest,
   calcSegmentedLprInterest,
-} = plugin.__test__;
+} = loadClient();
 
 test('memo keeps a failed draft and can retry without reporting a false save', async () => {
   let value = 'saved';

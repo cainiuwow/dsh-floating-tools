@@ -384,6 +384,18 @@ window.__ModuleLoader__.load({
       return dayCountMethod === 'both' ? (endDay - startDay + 1) : (endDay - startDay);
     }
 
+    // Static dates and unchanged announcements need processing only once per plugin load.
+    const INTEREST_TIMELINES = {};
+    for (const term of ['1y', '5y']) {
+      const rows = [
+        ...PBOC_BENCHMARK_HISTORY.map(row => ({ day: toUtcDayNumber(row.date), rate: row[term], source: '央行基准' })),
+        ...LPR_HISTORY.map(row => ({ day: toUtcDayNumber(row.date), rate: row[term], source: 'LPR' })),
+      ];
+      INTEREST_TIMELINES[term] = rows.filter((row, i) =>
+        i === 0 || row.rate !== rows[i - 1].rate || row.source !== rows[i - 1].source);
+    }
+    const LPR_COVERAGE_END = toUtcDayNumber(LPR_CHECKED_THROUGH) + 1;
+
     /**
      * LPR 历史分段计息（2019-08-20 前自动衔接央行贷款基准利率）。
      * 采用半开区间 [startDay, exclusiveEnd) 切分，严格保证各段天数之和等于总天数，
@@ -420,13 +432,9 @@ window.__ModuleLoader__.load({
       }
 
       const key = lprTerm === '5y' ? '5y' : '1y';
-      const timeline = [
-        ...PBOC_BENCHMARK_HISTORY.map(row => ({ day: toUtcDayNumber(row.date), rate: row[key], source: '央行基准' })),
-        ...LPR_HISTORY.map(row => ({ day: toUtcDayNumber(row.date), rate: row[key], source: 'LPR' })),
-      ];
-
+      const timeline = INTEREST_TIMELINES[key];
       const firstDay = timeline[0].day;
-      const coverageEnd = toUtcDayNumber(LPR_CHECKED_THROUGH) + 1;
+      let manualInfo;
       const uncovered = startDay < firstDay
         ? { start: fromUtcDayNumber(startDay), end: fromUtcDayNumber(Math.min(exclusiveEnd, firstDay) - 1) }
         : undefined;
@@ -439,24 +447,16 @@ window.__ModuleLoader__.load({
             error: `内置利率表起于 ${PBOC_BENCHMARK_HISTORY[0].date}。请手填此前区间已核实的适用年利率。`,
           };
         }
-        timeline.unshift({ day: startDay, rate, source: '手填年利率', rateLabel });
-      }
-
-      function nextChangeDay(day, curRate, curSource) {
-        for (let i = 0; i < timeline.length; i++) {
-          if (timeline[i].day > day && (timeline[i].rate !== curRate || timeline[i].source !== curSource)) {
-            return timeline[i].day;
-          }
-        }
-        return Infinity;
+        manualInfo = { rate, source: '手填年利率', rateLabel };
       }
 
       const segments = [];
       let rawTotalInterest = 0;
       let cur = startDay;
+      let rateIndex = timeline.findLastIndex(node => node.day <= cur);
       while (cur < exclusiveEnd) {
-        const info = timeline.findLast(node => node.day <= cur);
-        const nextDay = nextChangeDay(cur, info.rate, info.source);
+        const info = rateIndex < 0 ? manualInfo : timeline[rateIndex];
+        const nextDay = timeline[rateIndex + 1]?.day ?? Infinity;
         const segExclusiveEnd = Math.min(nextDay, exclusiveEnd);
         const segDays = segExclusiveEnd - cur;
         const segInterestRaw = (principal * info.rate * (info.rateLabel === undefined ? multiplier : 1) * segDays) / yearBasis;
@@ -471,6 +471,7 @@ window.__ModuleLoader__.load({
           interest: round2(segInterestRaw),
         });
         cur = segExclusiveEnd;
+        rateIndex++;
       }
 
       const interest = round2(rawTotalInterest);
@@ -485,7 +486,7 @@ window.__ModuleLoader__.load({
         total,
         segments,
         ...(uncovered ? { uncovered } : {}),
-        ...(exclusiveEnd > coverageEnd ? { afterCheckedThrough: true } : {}),
+        ...(exclusiveEnd > LPR_COVERAGE_END ? { afterCheckedThrough: true } : {}),
       };
     }
 
@@ -2502,6 +2503,8 @@ window.__ModuleLoader__.load({
         diffDays,
         calcInterest,
         calcSegmentedLprInterest,
+        PBOC_BENCHMARK_HISTORY,
+        LPR_HISTORY,
       },
     };
   },
