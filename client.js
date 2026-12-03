@@ -51,6 +51,7 @@ window.__ModuleLoader__.load({
       if (expr.length > 200) return { ok: false, error: '表达式过长' };
 
       let pos = 0;
+      const numberToken = /(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/y;
 
       function peek() {
         return expr[pos];
@@ -114,25 +115,12 @@ window.__ModuleLoader__.load({
           consume();
           return value;
         }
-        const start = pos;
-        let sawDigit = false;
-        let sawDot = false;
-        while (pos < expr.length) {
-          const ch = expr[pos];
-          if (ch >= '0' && ch <= '9') {
-            sawDigit = true;
-            pos++;
-          } else if (ch === '.' && !sawDot) {
-            sawDot = true;
-            pos++;
-          } else {
-            break;
-          }
-        }
-        if (!sawDigit) {
-          throw new Error('表达式格式有误');
-        }
-        const num = Number(expr.slice(start, pos));
+        // Results are written back with String(number), which may use e notation.
+        numberToken.lastIndex = pos;
+        const token = numberToken.exec(expr);
+        if (!token) throw new Error('表达式格式有误');
+        pos = numberToken.lastIndex;
+        const num = Number(token[0]);
         if (!Number.isFinite(num)) throw new Error('数值超出范围');
         return num;
       }
@@ -205,34 +193,44 @@ window.__ModuleLoader__.load({
     /**
      * 《诉讼费用交纳办法》第13条、第14条计算
      */
-    function calcPropertyAcceptFee(x) {
-      if (x <= 0) return 0;
-      if (x <= 10000) return 50;
-      if (x <= 100000) return round2(x * 0.025 - 200);
-      if (x <= 200000) return round2(x * 0.02 + 300);
-      if (x <= 500000) return round2(x * 0.015 + 1300);
-      if (x <= 1000000) return round2(x * 0.01 + 3800);
-      if (x <= 2000000) return round2(x * 0.009 + 4800);
-      if (x <= 5000000) return round2(x * 0.008 + 6800);
-      if (x <= 10000000) return round2(x * 0.007 + 11800);
-      if (x <= 20000000) return round2(x * 0.006 + 21800);
-      return round2(x * 0.005 + 41800);
+    function feeCents(amount, basisPoints, fixedYuan = 0) {
+      // Use the number's decimal form and round only at the cent boundary.
+      const [mantissa, exponent = '0'] = String(amount).split('e');
+      const [whole, fraction = ''] = mantissa.split('.');
+      const shift = Number(exponent) - fraction.length;
+      const numerator = BigInt(whole + fraction) * (shift > 0 ? 10n ** BigInt(shift) : 1n);
+      const denominator = shift < 0 ? 10n ** BigInt(-shift) : 1n;
+      const scaled = numerator * BigInt(basisPoints) + BigInt(fixedYuan) * 10000n * denominator;
+      const centDenominator = 100n * denominator;
+      return Number((scaled + centDenominator / 2n) / centDenominator);
     }
 
-    function calcPreservationFee(x) {
-      if (x <= 0) return 30;
-      if (x <= 1000) return 30;
-      if (x <= 100000) return round2(x * 0.01 + 20);
-      return Math.min(5000, round2(x * 0.005 + 520));
+    function propertyFeeCents(x) {
+      if (x <= 0) return 0;
+      if (x <= 10000) return 5000;
+      if (x <= 100000) return feeCents(x, 250, -200);
+      if (x <= 200000) return feeCents(x, 200, 300);
+      if (x <= 500000) return feeCents(x, 150, 1300);
+      if (x <= 1000000) return feeCents(x, 100, 3800);
+      if (x <= 2000000) return feeCents(x, 90, 4800);
+      if (x <= 5000000) return feeCents(x, 80, 6800);
+      if (x <= 10000000) return feeCents(x, 70, 11800);
+      if (x <= 20000000) return feeCents(x, 60, 21800);
+      return feeCents(x, 50, 41800);
     }
 
-    function calcExecutionFee(x) {
-      if (x <= 0) return 0;
-      if (x <= 10000) return 50;
-      if (x <= 500000) return round2(x * 0.015 - 100);
-      if (x <= 5000000) return round2(x * 0.01 + 2400);
-      if (x <= 10000000) return round2(x * 0.005 + 27400);
-      return round2(x * 0.001 + 67400);
+    function preservationFeeCents(x) {
+      if (x <= 1000) return 3000;
+      if (x <= 100000) return feeCents(x, 100, 20);
+      return Math.min(500000, feeCents(x, 50, 520));
+    }
+
+    function executionFeeCents(x) {
+      if (x <= 10000) return 5000;
+      if (x <= 500000) return feeCents(x, 150, -100);
+      if (x <= 5000000) return feeCents(x, 100, 2400);
+      if (x <= 10000000) return feeCents(x, 50, 27400);
+      return feeCents(x, 10, 67400);
     }
 
     function calcLitigationFees({
@@ -244,46 +242,45 @@ window.__ModuleLoader__.load({
       includeExecution = false,
       includePaymentOrder = false,
     }) {
-      let baseAccept = 0;
+      let baseAccept = 0; // integer cents throughout the fee calculation
       let note = '';
       if (caseType === 'property') {
-        baseAccept = calcPropertyAcceptFee(amount);
+        baseAccept = propertyFeeCents(amount);
       } else if (caseType === 'divorce') {
-        const extra = amount > 200000 ? round2((amount - 200000) * 0.005) : 0;
-        baseAccept = 300 + extra;
+        const extra = amount > 200000 ? feeCents(amount, 50, -1000) : 0;
+        baseAccept = 30000 + extra;
         note = '离婚基础受理费 50~300 元（按 300 元计），超 20 万部分按 0.5%';
       } else if (caseType === 'personality') {
         let extra = 0;
-        if (amount > 100000) extra = round2(50000 * 0.01 + (amount - 100000) * 0.005);
-        else if (amount > 50000) extra = round2((amount - 50000) * 0.01);
-        baseAccept = 500 + extra;
+        if (amount > 100000) extra = feeCents(amount, 50);
+        else if (amount > 50000) extra = feeCents(amount, 100, -500);
+        baseAccept = 50000 + extra;
         note = '人格权基础受理费 100~500 元（按 500 元计），5~10 万按 1%，超 10 万按 0.5%';
       } else if (caseType === 'ip') {
-        baseAccept = amount > 0 ? calcPropertyAcceptFee(amount) : 1000;
+        baseAccept = amount > 0 ? propertyFeeCents(amount) : 100000;
         note = amount > 0 ? '有争议金额按财产案件标准' : '无争议金额 500~1,000 元（按 1,000 元计）';
       } else if (caseType === 'labor') {
-        baseAccept = 10;
+        baseAccept = 1000;
         note = '劳动争议案件每件 10 元';
       } else if (caseType === 'admin') {
-        baseAccept = 50;
+        baseAccept = 5000;
         note = '一般行政案件 50 元/件（商标、专利、海事 100 元/件）';
       } else if (caseType === 'jurisdiction') {
-        baseAccept = 100;
+        baseAccept = 10000;
         note = '管辖权异议不成立 50~100 元/件（按 100 元计）';
       }
 
-      const acceptFee = includeAccept ? round2(baseAccept * (halfAccept ? 0.5 : 1)) : 0;
-      const preservationFee = includePreservation ? calcPreservationFee(amount) : 0;
-      const executionFee = includeExecution ? (amount > 0 ? calcExecutionFee(amount) : 500) : 0;
-      const paymentOrderFee = includePaymentOrder ? round2(calcPropertyAcceptFee(amount) / 3) : 0;
-      const total = round2(acceptFee + preservationFee + executionFee + paymentOrderFee);
+      const acceptFee = includeAccept ? Math.round(baseAccept / (halfAccept ? 2 : 1)) : 0;
+      const preservationFee = includePreservation ? preservationFeeCents(amount) : 0;
+      const executionFee = includeExecution ? (amount > 0 ? executionFeeCents(amount) : 50000) : 0;
+      const paymentOrderFee = includePaymentOrder ? Math.round(propertyFeeCents(amount) / 3) : 0;
 
       return {
-        acceptFee,
-        preservationFee,
-        executionFee,
-        paymentOrderFee,
-        total,
+        acceptFee: acceptFee / 100,
+        preservationFee: preservationFee / 100,
+        executionFee: executionFee / 100,
+        paymentOrderFee: paymentOrderFee / 100,
+        total: (acceptFee + preservationFee + executionFee + paymentOrderFee) / 100,
         note,
       };
     }
@@ -291,22 +288,22 @@ window.__ModuleLoader__.load({
     /**
      * 国务院《仲裁委员会仲裁收费办法》超额累进基准
      */
-    function calcArbitrationAcceptFee(x) {
+    function arbitrationFeeCents(x) {
       if (x <= 0) return 0;
-      if (x <= 1000) return 100;
-      if (x <= 50000) return round2(100 + (x - 1000) * 0.05);
-      if (x <= 100000) return round2(2550 + (x - 50000) * 0.04);
-      if (x <= 200000) return round2(4550 + (x - 100000) * 0.03);
-      if (x <= 500000) return round2(7550 + (x - 200000) * 0.02);
-      if (x <= 1000000) return round2(13550 + (x - 500000) * 0.01);
-      return round2(18550 + (x - 1000000) * 0.005);
+      if (x <= 1000) return 10000;
+      if (x <= 50000) return feeCents(x, 500, 50);
+      if (x <= 100000) return feeCents(x, 400, 550);
+      if (x <= 200000) return feeCents(x, 300, 1550);
+      if (x <= 500000) return feeCents(x, 200, 3550);
+      if (x <= 1000000) return feeCents(x, 100, 8550);
+      return feeCents(x, 50, 13550);
     }
 
     function calcArbitrationFees({ amount = 0, handlingRatio = 0.3 }) {
-      const acceptFee = calcArbitrationAcceptFee(amount);
-      const handlingFee = amount > 0 ? round2(acceptFee * handlingRatio) : 0;
-      const total = round2(acceptFee + handlingFee);
-      return { acceptFee, handlingFee, total };
+      const acceptFee = arbitrationFeeCents(amount);
+      // The selector offers 0, 0.3, 0.4 and 0.5: use their integer tenths.
+      const handlingFee = amount > 0 ? Math.round(acceptFee * (handlingRatio * 10) / 10) : 0;
+      return { acceptFee: acceptFee / 100, handlingFee: handlingFee / 100, total: (acceptFee + handlingFee) / 100 };
     }
 
     // 中国货币网历史公告为最新区间的核对来源。
@@ -388,13 +385,13 @@ window.__ModuleLoader__.load({
     const INTEREST_TIMELINES = {};
     for (const term of ['1y', '5y']) {
       const rows = [
-        ...PBOC_BENCHMARK_HISTORY.map(row => ({ day: toUtcDayNumber(row.date), rate: row[term], source: '央行基准' })),
-        ...LPR_HISTORY.map(row => ({ day: toUtcDayNumber(row.date), rate: row[term], source: 'LPR' })),
+        ...PBOC_BENCHMARK_HISTORY.map(row => ({ day: Date.parse(row.date) / 86400000, rate: row[term], source: '央行基准' })),
+        ...LPR_HISTORY.map(row => ({ day: Date.parse(row.date) / 86400000, rate: row[term], source: 'LPR' })),
       ];
       INTEREST_TIMELINES[term] = rows.filter((row, i) =>
         i === 0 || row.rate !== rows[i - 1].rate || row.source !== rows[i - 1].source);
     }
-    const LPR_COVERAGE_END = toUtcDayNumber(LPR_CHECKED_THROUGH) + 1;
+    const LPR_COVERAGE_END = Date.parse(LPR_CHECKED_THROUGH) / 86400000 + 1;
 
     /**
      * LPR 历史分段计息（2019-08-20 前自动衔接央行贷款基准利率）。
@@ -431,8 +428,7 @@ window.__ModuleLoader__.load({
         return { ok: true, totalDays, interest: 0, total: round2(principal), segments: [] };
       }
 
-      const key = lprTerm === '5y' ? '5y' : '1y';
-      const timeline = INTEREST_TIMELINES[key];
+      const timeline = INTEREST_TIMELINES[lprTerm];
       const firstDay = timeline[0].day;
       let manualInfo;
       const uncovered = startDay < firstDay
@@ -1121,11 +1117,11 @@ window.__ModuleLoader__.load({
       let text = '';
       let saved = '';
       let conflict = null;
-      let dirty = false;
       let status = '已自动保存';
       let revision = 0;
       let hydrated = false;
       let checkpointValue = null;
+      const isDirty = () => text !== saved || conflict !== null;
 
       function hydrate() {
         if (hydrated) return;
@@ -1137,8 +1133,7 @@ window.__ModuleLoader__.load({
             || !(draft.conflict === null || typeof draft.conflict === 'string')) return;
           checkpointValue = raw;
           ({ text, saved, conflict } = draft);
-          dirty = text !== saved || conflict !== null;
-          if (dirty) status = '草稿已恢复，尚未保存';
+          if (isDirty()) status = '草稿已恢复，尚未保存';
         } catch {
           // The shared memo remains usable when tab storage is unavailable.
         }
@@ -1149,7 +1144,7 @@ window.__ModuleLoader__.load({
         try {
           const store = draftStorage();
           const current = store.getItem(draftKey);
-          if (!dirty) {
+          if (!isDirty()) {
             // A pending save from an unloaded instance must leave a newer draft alone.
             if (checkpointValue !== null && current === checkpointValue) store.removeItem(draftKey);
             checkpointValue = null;
@@ -1174,12 +1169,11 @@ window.__ModuleLoader__.load({
       }
 
       function reconcile(current) {
-        if (dirty && current !== saved && current !== text) {
+        if (isDirty() && current !== saved && current !== text) {
           conflict = current;
           status = '检测到其他窗口更新，本稿未保存';
-        } else if (!dirty || current === text) {
+        } else if (!isDirty() || current === text) {
           text = saved = current;
-          dirty = false;
           conflict = null;
           status = '已同步';
         }
@@ -1199,8 +1193,7 @@ window.__ModuleLoader__.load({
         hydrate();
         revision++;
         text = value;
-        dirty = text !== saved || conflict !== null;
-        if (conflict === null) status = dirty ? '保存中…' : '已自动保存';
+        if (conflict === null) status = isDirty() ? '保存中…' : '已自动保存';
         checkpoint(true);
       }
 
@@ -1219,7 +1212,7 @@ window.__ModuleLoader__.load({
       }
 
       function commit(confirmedOtherDraft) {
-        if (!dirty) return true;
+        if (!isDirty()) return true;
         if (superseded()) return false;
         if (conflict !== null && confirmedOtherDraft === null) return false;
         try {
@@ -1228,16 +1221,15 @@ window.__ModuleLoader__.load({
           const expected = confirmedOtherDraft ?? saved;
           if (current !== expected) {
             reconcile(current);
-            if (dirty) {
+            if (isDirty()) {
               conflict = current;
               status = '检测到其他窗口更新，本稿未保存';
             }
             checkpoint();
-            return !dirty;
+            return !isDirty();
           }
           if (text !== current) store.setItem(key, text);
           saved = text;
-          dirty = false;
           conflict = null;
           status = '已自动保存';
           checkpoint();
@@ -1253,7 +1245,6 @@ window.__ModuleLoader__.load({
         try {
           text = saved = storage().getItem(key) ?? '';
           revision++;
-          dirty = false;
           conflict = null;
           status = '已同步';
           checkpoint();
@@ -1266,7 +1257,7 @@ window.__ModuleLoader__.load({
 
       function restoreDraft(value) {
         edit(value);
-        if (dirty) {
+        if (isDirty()) {
           conflict = saved;
           status = '草稿已恢复，尚未保存';
           checkpoint();
@@ -1274,10 +1265,10 @@ window.__ModuleLoader__.load({
       }
 
       function preserveOnUnload() {
-        return !dirty || checkpoint() || (canFlushSync() && commit(null));
+        return !isDirty() || checkpoint() || (canFlushSync() && commit(null));
       }
 
-      return { snapshot: () => ({ text, dirty, conflict, status }), refresh, edit, save, preserveOnUnload, useOtherDraft, restoreDraft };
+      return { snapshot: () => ({ text, dirty: isDirty(), conflict, status }), refresh, edit, save, preserveOnUnload, useOtherDraft, restoreDraft };
     }
 
     // Keep pending edits in this tab across a remount or reload.
@@ -1292,17 +1283,46 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function useCopyFeedback(delay = 1500) {
+      const [copyState, setCopyState] = useState('idle');
+      const mountedRef = useRef(true);
+      const timerRef = useRef(null);
+      const attemptRef = useRef(0);
+      useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+          mountedRef.current = false;
+          clearTimeout(timerRef.current);
+        };
+      }, []);
+      const copyText = async text => {
+        if (!text) return;
+        const attempt = ++attemptRef.current;
+        let result = 'ok';
+        try { await navigator.clipboard.writeText(text); }
+        catch { result = 'error'; }
+        if (!mountedRef.current || attempt !== attemptRef.current) return;
+        setCopyState(result);
+        clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(() => setCopyState('idle'), delay);
+      };
+      const resetCopy = () => {
+        attemptRef.current++;
+        clearTimeout(timerRef.current);
+        setCopyState('idle');
+      };
+      return { copyState, copyText, mountedRef, resetCopy };
+    }
+
     function MemoPane() {
       const [view, setView] = useState(() => {
         memoBuffer.refresh();
         return memoBuffer.snapshot();
       });
       const { text, status: saveState, conflict, dirty } = view;
-      const [copyState, setCopyState] = useState('idle');
+      const { copyState, copyText, mountedRef } = useCopyFeedback(1600);
       const [undoText, setUndoText] = useState(null);
-      const mountedRef = useRef(true);
       const undoTimerRef = useRef(null);
-      const copyTimerRef = useRef(null);
 
       const flushSave = useCallback(async (useThisDraft = false) => {
         await memoBuffer.save(useThisDraft);
@@ -1316,7 +1336,6 @@ window.__ModuleLoader__.load({
       }
 
       useEffect(() => {
-        mountedRef.current = true;
         const restored = memoBuffer.snapshot();
         if (restored.dirty && restored.conflict === null) void flushSave();
         const onStorage = async event => {
@@ -1330,36 +1349,16 @@ window.__ModuleLoader__.load({
         };
         window.addEventListener('storage', onStorage);
         return () => {
-          mountedRef.current = false;
           window.removeEventListener('storage', onStorage);
           void memoBuffer.save();
-          if (undoTimerRef.current !== null) clearTimeout(undoTimerRef.current);
-          if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+          clearTimeout(undoTimerRef.current);
         };
       }, [flushSave]);
 
-      const handleCopy = async () => {
-        if (!text) return;
-        try {
-          await navigator.clipboard.writeText(text);
-          if (!mountedRef.current) return;
-          setCopyState('ok');
-        } catch {
-          if (!mountedRef.current) return;
-          setCopyState('error');
-        }
-        if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = setTimeout(() => {
-          if (mountedRef.current) setCopyState('idle');
-        }, 1600);
-      };
-
       const offerUndo = (value, requireConfirmation = false) => {
         setUndoText({ value, requireConfirmation });
-        if (undoTimerRef.current !== null) clearTimeout(undoTimerRef.current);
-        undoTimerRef.current = setTimeout(() => {
-          if (mountedRef.current) setUndoText(null);
-        }, 6000);
+        clearTimeout(undoTimerRef.current);
+        undoTimerRef.current = setTimeout(() => setUndoText(null), 6000);
       };
 
       const handleClear = () => {
@@ -1425,7 +1424,7 @@ window.__ModuleLoader__.load({
               type: 'button',
               className: 'dsh-ft-small-btn',
               disabled: !text,
-              onClick: handleCopy,
+              onClick: () => copyText(text),
             }, copyState === 'ok' ? '已复制 ✓' : copyState === 'error' ? '复制失败' : '复制'),
             h('button', {
               type: 'button',
@@ -1442,9 +1441,7 @@ window.__ModuleLoader__.load({
       const [expr, setExpr] = useState('');
       const [committedResult, setCommittedResult] = useState('');
       const [errorMsg, setErrorMsg] = useState('');
-      const [copyState, setCopyState] = useState('idle');
-      const mountedRef = useRef(true);
-      const copyTimerRef = useRef(null);
+      const { copyState, copyText } = useCopyFeedback();
       const [history, setHistory] = useState(() => {
         try {
           const parsed = JSON.parse(readStorage(STORAGE_KEYS.calcHistory, '[]'));
@@ -1453,32 +1450,13 @@ window.__ModuleLoader__.load({
           return [];
         }
       });
-      const inputRef = useRef(null);
-
-      useEffect(() => {
-        mountedRef.current = true;
-        return () => {
-          mountedRef.current = false;
-          if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
-        };
-      }, []);
-
       const liveEval = useMemo(() => {
         if (!expr.trim()) return null;
         return evaluateExpression(expr);
       }, [expr]);
 
-      const displayValue = useMemo(() => {
-        if (errorMsg) return committedResult || '0';
-        if (liveEval?.ok) return formatDisplayNumber(liveEval.value);
-        if (committedResult) return committedResult;
-        return '0';
-      }, [errorMsg, liveEval, committedResult]);
-
-      const rawCopyValue = useMemo(() => {
-        if (liveEval?.ok) return String(liveEval.value);
-        return committedResult.replace(/,/g, '');
-      }, [liveEval, committedResult]);
+      const displayValue = !errorMsg && liveEval?.ok ? formatDisplayNumber(liveEval.value) : committedResult || '0';
+      const rawCopyValue = liveEval?.ok ? String(liveEval.value) : committedResult.replace(/,/g, '');
 
       const appendToken = token => {
         setErrorMsg('');
@@ -1497,8 +1475,8 @@ window.__ModuleLoader__.load({
       };
 
       const handleEvaluate = () => {
-        if (!expr.trim()) return;
-        const res = evaluateExpression(expr);
+        const res = liveEval;
+        if (!res) return;
         if (!res.ok) {
           setErrorMsg(res.error || '表达式格式有误');
           return;
@@ -1513,22 +1491,6 @@ window.__ModuleLoader__.load({
           return next;
         });
         setExpr(String(res.value));
-      };
-
-      const handleCopyResult = async () => {
-        const valueToCopy = rawCopyValue || '0';
-        try {
-          await navigator.clipboard.writeText(valueToCopy);
-          if (!mountedRef.current) return;
-          setCopyState('ok');
-        } catch {
-          if (!mountedRef.current) return;
-          setCopyState('error');
-        }
-        if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = setTimeout(() => {
-          if (mountedRef.current) setCopyState('idle');
-        }, 1500);
       };
 
       const handleKeyDown = e => {
@@ -1571,7 +1533,6 @@ window.__ModuleLoader__.load({
           'div',
           { className: 'dsh-ft-calc-screen' },
           h('input', {
-            ref: inputRef,
             type: 'text',
             className: 'dsh-ft-calc-input',
             value: expr,
@@ -1589,7 +1550,7 @@ window.__ModuleLoader__.load({
             h('button', {
               type: 'button',
               className: 'dsh-ft-small-btn',
-              onClick: handleCopyResult,
+              onClick: () => copyText(rawCopyValue || '0'),
               title: '复制当前计算结果',
             }, copyState === 'ok' ? '已复制 ✓' : copyState === 'error' ? '复制失败' : '复制结果'),
             h('div', { className: 'dsh-ft-calc-result', 'data-testid': 'dsh-ft-calc-result' }, displayValue)
@@ -1645,22 +1606,36 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function inputField(label, value, onChange, { type = 'text', ...props } = {}) {
+      return h('div', { className: 'dsh-ft-field' },
+        h('label', { className: 'dsh-ft-label' }, label),
+        h('input', { type, inputMode: type === 'text' ? 'decimal' : undefined,
+          className: 'dsh-ft-input', value, onChange: e => onChange(e.target.value), 'aria-label': label, ...props })
+      );
+    }
+
+    function selectField(label, value, onChange, options, { fieldStyle, ...props } = {}) {
+      return h('div', { className: 'dsh-ft-field', style: fieldStyle },
+        h('label', { className: 'dsh-ft-label' }, label),
+        h('select', { className: 'dsh-ft-select', value, onChange: e => onChange(e.target.value), 'aria-label': label, ...props },
+          options.map(([value, label]) => h('option', { key: value, value }, label)))
+      );
+    }
+
+    function resultLine(label, value, { total = false, testId, emphasized = false } = {}) {
+      return h('div', { className: total ? 'dsh-ft-result-total' : 'dsh-ft-result-line' },
+        h('span', null, label),
+        h('span', { className: total ? 'dsh-ft-result-total-num' : undefined,
+          'data-testid': testId, style: emphasized ? { fontWeight: 600 } : undefined }, value)
+      );
+    }
+
     function LegalCalcPane() {
       const [subTab, setSubTab] = useState(() => {
         const saved = readStorage(STORAGE_KEYS.legalSubTab, 'litigation');
         return ['litigation', 'arbitration', 'interest'].includes(saved) ? saved : 'litigation';
       });
-      const [copyState, setCopyState] = useState('idle');
-      const mountedRef = useRef(true);
-      const copyTimerRef = useRef(null);
-
-      useEffect(() => {
-        mountedRef.current = true;
-        return () => {
-          mountedRef.current = false;
-          if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
-        };
-      }, []);
+      const { copyState, copyText, resetCopy } = useCopyFeedback();
 
       // 诉讼费状态
       const [caseType, setCaseType] = useState('property');
@@ -1692,23 +1667,7 @@ window.__ModuleLoader__.load({
       const switchSubTab = next => {
         setSubTab(next);
         writeStorage(STORAGE_KEYS.legalSubTab, next);
-        setCopyState('idle');
-      };
-
-      const copyText = async text => {
-        if (!text) return;
-        try {
-          await navigator.clipboard.writeText(text);
-          if (!mountedRef.current) return;
-          setCopyState('ok');
-        } catch {
-          if (!mountedRef.current) return;
-          setCopyState('error');
-        }
-        if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = setTimeout(() => {
-          if (mountedRef.current) setCopyState('idle');
-        }, 1500);
+        resetCopy();
       };
 
       const litAmount = parseMoney(litAmountStr);
@@ -1755,7 +1714,6 @@ window.__ModuleLoader__.load({
 
       const lprRes = useMemo(() => {
         if (interestMode !== 'lpr') return null;
-        if (Number.isNaN(principal)) return { ok: false, error: '请输入有效本金' };
         return calcSegmentedLprInterest({
           principal,
           startDate,
@@ -1786,7 +1744,7 @@ window.__ModuleLoader__.load({
           const s = toUtcDayNumber(nextStart);
           const e = toUtcDayNumber(nextEnd);
           if (!Number.isNaN(s) && !Number.isNaN(e) && e >= s) {
-            setDaysStr(String(diffDays(nextStart, nextEnd, nextMethod)));
+            setDaysStr(String(e - s + Number(nextMethod === 'both')));
           } else {
             setDaysStr('');
           }
@@ -1811,7 +1769,7 @@ window.__ModuleLoader__.load({
 
       const buildIntCopy = () => {
         if (interestMode === 'lpr') {
-          if (!lprRes?.ok) return '';
+          if (!lprRes.ok) return '';
           const termLabel = lprTerm === '5y' ? '5年期以上LPR' : '1年期LPR';
           const methodLabel = dayCountMethod === 'both' ? '算头又算尾' : '算头不算尾';
           const rules = lprRes.uncovered
@@ -1862,80 +1820,30 @@ window.__ModuleLoader__.load({
           'div',
           { className: 'dsh-ft-form', 'data-testid': 'dsh-ft-litigation-form' },
           h('div', { className: 'dsh-ft-field-row' },
-            h('div', { className: 'dsh-ft-field' },
-              h('label', { className: 'dsh-ft-label' }, '案件类型'),
-              h('select', {
-                className: 'dsh-ft-select',
-                value: caseType,
-                onChange: e => setCaseType(e.target.value),
-                'aria-label': '案件类型',
-              },
-              h('option', { value: 'property' }, '财产案件'),
-              h('option', { value: 'divorce' }, '离婚案件'),
-              h('option', { value: 'personality' }, '人格权案件'),
-              h('option', { value: 'ip' }, '知识产权案件'),
-              h('option', { value: 'labor' }, '劳动争议(10元)'),
-              h('option', { value: 'admin' }, '行政案件(50元)'),
-              h('option', { value: 'jurisdiction' }, '管辖权异议(100元)'))
-            ),
-            h('div', { className: 'dsh-ft-field' },
-              h('label', { className: 'dsh-ft-label' }, '标的金额（元）'),
-              h('input', {
-                type: 'text',
-                inputMode: 'decimal',
-                className: 'dsh-ft-input',
-                value: litAmountStr,
-                onChange: e => setLitAmountStr(e.target.value),
-                placeholder: '例如 100000',
-                'aria-label': '诉讼标的金额',
-              })
-            )
+            selectField('案件类型', caseType, setCaseType, [
+              ['property', '财产案件'], ['divorce', '离婚案件'], ['personality', '人格权案件'],
+              ['ip', '知识产权案件'], ['labor', '劳动争议(10元)'], ['admin', '行政案件(50元)'],
+              ['jurisdiction', '管辖权异议(100元)'],
+            ]),
+            inputField('标的金额（元）', litAmountStr, setLitAmountStr,
+              { placeholder: '例如 100000', 'aria-label': '诉讼标的金额' })
           ),
           h('div', { className: 'dsh-ft-checks' },
-            h('label', { className: 'dsh-ft-check' },
-              h('input', { type: 'checkbox', checked: includeAccept, onChange: e => setIncludeAccept(e.target.checked) }),
-              '案件受理费'
-            ),
-            h('label', { className: 'dsh-ft-check' },
-              h('input', { type: 'checkbox', checked: halfAccept, onChange: e => setHalfAccept(e.target.checked) }),
-              '减半(简易/调解)'
-            ),
-            h('label', { className: 'dsh-ft-check' },
-              h('input', { type: 'checkbox', checked: includePreservation, onChange: e => setIncludePreservation(e.target.checked) }),
-              '保全费(封顶5000)'
-            ),
-            h('label', { className: 'dsh-ft-check' },
-              h('input', { type: 'checkbox', checked: includeExecution, onChange: e => setIncludeExecution(e.target.checked) }),
-              '申请执行费'
-            ),
-            h('label', { className: 'dsh-ft-check' },
-              h('input', { type: 'checkbox', checked: includePaymentOrder, onChange: e => setIncludePaymentOrder(e.target.checked) }),
-              '支付令(1/3)'
-            )
+            [
+              ['案件受理费', includeAccept, setIncludeAccept], ['减半(简易/调解)', halfAccept, setHalfAccept],
+              ['保全费(封顶5000)', includePreservation, setIncludePreservation],
+              ['申请执行费', includeExecution, setIncludeExecution], ['支付令(1/3)', includePaymentOrder, setIncludePaymentOrder],
+            ].map(([label, checked, setValue]) => h('label', { key: label, className: 'dsh-ft-check' },
+              h('input', { type: 'checkbox', checked, onChange: e => setValue(e.target.checked) }), label))
           ),
           litRes ? h(
             'div',
             { className: 'dsh-ft-result-card' },
-            includeAccept && h('div', { className: 'dsh-ft-result-line' },
-              h('span', null, halfAccept ? '受理费（减半）' : '案件受理费'),
-              h('span', null, formatYuan(litRes.acceptFee))
-            ),
-            includePreservation && h('div', { className: 'dsh-ft-result-line' },
-              h('span', null, '申请保全费'),
-              h('span', null, formatYuan(litRes.preservationFee))
-            ),
-            includeExecution && h('div', { className: 'dsh-ft-result-line' },
-              h('span', null, '申请执行费'),
-              h('span', null, formatYuan(litRes.executionFee))
-            ),
-            includePaymentOrder && h('div', { className: 'dsh-ft-result-line' },
-              h('span', null, '支付令申请费'),
-              h('span', null, formatYuan(litRes.paymentOrderFee))
-            ),
-            h('div', { className: 'dsh-ft-result-total' },
-              h('span', null, '诉讼费合计'),
-              h('span', { className: 'dsh-ft-result-total-num', 'data-testid': 'dsh-ft-litigation-total' }, formatYuan(litRes.total))
-            ),
+            includeAccept && resultLine(halfAccept ? '受理费（减半）' : '案件受理费', formatYuan(litRes.acceptFee)),
+            includePreservation && resultLine('申请保全费', formatYuan(litRes.preservationFee)),
+            includeExecution && resultLine('申请执行费', formatYuan(litRes.executionFee)),
+            includePaymentOrder && resultLine('支付令申请费', formatYuan(litRes.paymentOrderFee)),
+            resultLine('诉讼费合计', formatYuan(litRes.total), { total: true, testId: 'dsh-ft-litigation-total' }),
             litRes.note && h('div', { className: 'dsh-ft-hint' }, litRes.note),
             h('div', { className: 'dsh-ft-btn-row', style: { justifyContent: 'flex-end' } },
               h('button', { type: 'button', className: 'dsh-ft-small-btn', onClick: () => setLitAmountStr('') }, '重置'),
@@ -1948,46 +1856,18 @@ window.__ModuleLoader__.load({
         subTab === 'arbitration' && h(
           'div',
           { className: 'dsh-ft-form', 'data-testid': 'dsh-ft-arbitration-form' },
-          h('div', { className: 'dsh-ft-field' },
-            h('label', { className: 'dsh-ft-label' }, '争议金额（元）'),
-            h('input', {
-              type: 'text',
-              inputMode: 'decimal',
-              className: 'dsh-ft-input',
-              value: arbAmountStr,
-              onChange: e => setArbAmountStr(e.target.value),
-              placeholder: '例如 500000',
-              'aria-label': '仲裁争议金额',
-            })
-          ),
-          h('div', { className: 'dsh-ft-field' },
-            h('label', { className: 'dsh-ft-label' }, '案件处理费估算比例'),
-            h('select', {
-              className: 'dsh-ft-select',
-              value: String(handlingRatio),
-              onChange: e => setHandlingRatio(Number(e.target.value)),
-              'aria-label': '案件处理费比例',
-            },
-            h('option', { value: '0' }, '不计处理费（仅算受理费）'),
-            h('option', { value: '0.3' }, '按受理费 30% 估算（常见）'),
-            h('option', { value: '0.4' }, '按受理费 40% 估算'),
-            h('option', { value: '0.5' }, '按受理费 50% 估算'))
-          ),
+          inputField('争议金额（元）', arbAmountStr, setArbAmountStr,
+            { placeholder: '例如 500000', 'aria-label': '仲裁争议金额' }),
+          selectField('案件处理费估算比例', String(handlingRatio), value => setHandlingRatio(Number(value)), [
+            ['0', '不计处理费（仅算受理费）'], ['0.3', '按受理费 30% 估算（常见）'],
+            ['0.4', '按受理费 40% 估算'], ['0.5', '按受理费 50% 估算'],
+          ], { 'aria-label': '案件处理费比例' }),
           arbRes ? h(
             'div',
             { className: 'dsh-ft-result-card' },
-            h('div', { className: 'dsh-ft-result-line' },
-              h('span', null, '案件受理费'),
-              h('span', null, formatYuan(arbRes.acceptFee))
-            ),
-            handlingRatio > 0 && h('div', { className: 'dsh-ft-result-line' },
-              h('span', null, `案件处理费（${Math.round(handlingRatio * 100)}%）`),
-              h('span', null, formatYuan(arbRes.handlingFee))
-            ),
-            h('div', { className: 'dsh-ft-result-total' },
-              h('span', null, '仲裁费合计'),
-              h('span', { className: 'dsh-ft-result-total-num', 'data-testid': 'dsh-ft-arbitration-total' }, formatYuan(arbRes.total))
-            ),
+            resultLine('案件受理费', formatYuan(arbRes.acceptFee)),
+            handlingRatio > 0 && resultLine(`案件处理费（${Math.round(handlingRatio * 100)}%）`, formatYuan(arbRes.handlingFee)),
+            resultLine('仲裁费合计', formatYuan(arbRes.total), { total: true, testId: 'dsh-ft-arbitration-total' }),
             h('div', { className: 'dsh-ft-btn-row', style: { justifyContent: 'flex-end' } },
               h('button', { type: 'button', className: 'dsh-ft-small-btn', onClick: () => setArbAmountStr('') }, '重置'),
               h('button', { type: 'button', className: 'dsh-ft-small-btn', onClick: () => copyText(buildArbCopy()) }, copyState === 'ok' ? '已复制 ✓' : copyState === 'error' ? '复制失败' : '复制明细')
@@ -2000,127 +1880,40 @@ window.__ModuleLoader__.load({
           'div',
           { className: 'dsh-ft-form', 'data-testid': 'dsh-ft-interest-form' },
           h('div', { className: 'dsh-ft-field-row' },
-            h('div', { className: 'dsh-ft-field' },
-              h('label', { className: 'dsh-ft-label' }, '计息类型'),
-              h('select', {
-                className: 'dsh-ft-select',
-                value: interestMode,
-                onChange: e => setInterestMode(e.target.value),
-                'aria-label': '计息类型',
-              },
-              h('option', { value: 'lpr' }, 'LPR 分段计息（推荐）'),
-              h('option', { value: 'general' }, '固定利率 / 违约金'),
-              h('option', { value: 'delay' }, '迟延履行(日万分之1.75)'))
-            ),
-            h('div', { className: 'dsh-ft-field' },
-              h('label', { className: 'dsh-ft-label' }, '本金（元）'),
-              h('input', {
-                type: 'text',
-                inputMode: 'decimal',
-                className: 'dsh-ft-input',
-                value: principalStr,
-                onChange: e => setPrincipalStr(e.target.value),
-                placeholder: '例如 100000',
-                'aria-label': '计息本金',
-              })
-            )
+            selectField('计息类型', interestMode, setInterestMode, [
+              ['lpr', 'LPR 分段计息（推荐）'], ['general', '固定利率 / 违约金'], ['delay', '迟延履行(日万分之1.75)'],
+            ]),
+            inputField('本金（元）', principalStr, setPrincipalStr, { placeholder: '例如 100000', 'aria-label': '计息本金' })
           ),
           h('div', { className: 'dsh-ft-field-row' },
-            h('div', { className: 'dsh-ft-field' },
-              h('label', { className: 'dsh-ft-label' }, '起算日期'),
-              h('input', {
-                type: 'date',
-                className: 'dsh-ft-input',
-                value: startDate,
-                onChange: e => {
-                  setStartDate(e.target.value);
-                  setManualAnnualRate('');
-                  syncDateDays(e.target.value, endDate);
-                },
-                'aria-label': '起算日期',
-              })
-            ),
-            h('div', { className: 'dsh-ft-field' },
-              h('label', { className: 'dsh-ft-label' }, '截止日期'),
-              h('input', {
-                type: 'date',
-                className: 'dsh-ft-input',
-                value: endDate,
-                onChange: e => {
-                  setEndDate(e.target.value);
-                  setManualAnnualRate('');
-                  syncDateDays(startDate, e.target.value);
-                },
-                'aria-label': '截止日期',
-              })
-            )
+            inputField('起算日期', startDate, value => {
+              setStartDate(value);
+              setManualAnnualRate('');
+              syncDateDays(value, endDate);
+            }, { type: 'date' }),
+            inputField('截止日期', endDate, value => {
+              setEndDate(value);
+              setManualAnnualRate('');
+              syncDateDays(startDate, value);
+            }, { type: 'date' })
           ),
           h('div', { className: 'dsh-ft-field-row' },
-            h('div', { className: 'dsh-ft-field' },
-              h('label', { className: 'dsh-ft-label' }, '天数计算方式'),
-              h('select', {
-                className: 'dsh-ft-select',
-                value: dayCountMethod,
-                onChange: e => {
-                  const next = e.target.value;
-                  setManualAnnualRate('');
-                  setDayCountMethod(next);
-                  syncDateDays(startDate, endDate, next);
-                },
-                'aria-label': '天数计算方式',
-              },
-              h('option', { value: 'one' }, '算头不算尾（常规）'),
-              h('option', { value: 'both' }, '算头又算尾（含两头）'))
-            ),
-            interestMode === 'lpr' ? h('div', { className: 'dsh-ft-field' },
-              h('label', { className: 'dsh-ft-label' }, '全年计息基数'),
-              h('select', {
-                className: 'dsh-ft-select',
-                value: String(yearBasis),
-                onChange: e => setYearBasis(Number(e.target.value)),
-                'aria-label': '全年计息基数',
-              },
-              h('option', { value: '365' }, '365 天/年（司法常用）'),
-              h('option', { value: '360' }, '360 天/年（银行惯例）'))
-            ) : h('div', { className: 'dsh-ft-field' },
-              h('label', { className: 'dsh-ft-label' }, '计息天数'),
-              h('input', {
-                type: 'number',
-                min: '0',
-                className: 'dsh-ft-input',
-                value: daysStr,
-                onChange: e => setDaysStr(e.target.value),
-                placeholder: '自动算或手填',
-                'aria-label': '计息天数',
-              })
-            )
+            selectField('天数计算方式', dayCountMethod, next => {
+              setManualAnnualRate('');
+              setDayCountMethod(next);
+              syncDateDays(startDate, endDate, next);
+            }, [['one', '算头不算尾（常规）'], ['both', '算头又算尾（含两头）']]),
+            interestMode === 'lpr'
+              ? selectField('全年计息基数', String(yearBasis), value => setYearBasis(Number(value)),
+                [['365', '365 天/年（司法常用）'], ['360', '360 天/年（银行惯例）']])
+              : inputField('计息天数', daysStr, setDaysStr, { type: 'number', min: '0', placeholder: '自动算或手填' })
           ),
 
           interestMode === 'lpr' && h('div', { className: 'dsh-ft-field' },
             h('div', { className: 'dsh-ft-field-row' },
-              h('div', { className: 'dsh-ft-field' },
-                h('label', { className: 'dsh-ft-label' }, 'LPR 档位'),
-                h('select', {
-                  className: 'dsh-ft-select',
-                  value: lprTerm,
-                  onChange: e => setLprTerm(e.target.value),
-                  'aria-label': 'LPR档位',
-                },
-                h('option', { value: '1y' }, '1年期 LPR'),
-                h('option', { value: '5y' }, '5年期以上 LPR'))
-              ),
-              h('div', { className: 'dsh-ft-field' },
-                h('label', { className: 'dsh-ft-label' }, '利率倍率'),
-                h('input', {
-                  type: 'text',
-                  inputMode: 'decimal',
-                  className: 'dsh-ft-input',
-                  value: lprMultiplierStr,
-                  onChange: e => setLprMultiplierStr(e.target.value),
-                  placeholder: '例如 1 或 1.5',
-                  'aria-label': '利率倍率',
-                })
-              )
+              selectField('LPR 档位', lprTerm, setLprTerm, [['1y', '1年期 LPR'], ['5y', '5年期以上 LPR']],
+                { 'aria-label': 'LPR档位' }),
+              inputField('利率倍率', lprMultiplierStr, setLprMultiplierStr, { placeholder: '例如 1 或 1.5' })
             ),
             h('div', { className: 'dsh-ft-quick-pills', style: { marginTop: '4px' } },
               ['1', '1.3', '1.5', '4'].map(m =>
@@ -2134,7 +1927,7 @@ window.__ModuleLoader__.load({
             )
           ),
 
-          interestMode === 'lpr' && lprRes?.uncovered &&
+          interestMode === 'lpr' && lprRes.uncovered &&
             h('label', { className: 'dsh-ft-field' },
               h('span', { className: 'dsh-ft-label' }, `${lprRes.uncovered.start} 至 ${lprRes.uncovered.end} 的适用年利率（%）`),
               h('input', {
@@ -2147,47 +1940,17 @@ window.__ModuleLoader__.load({
             `内置起点 ${PBOC_BENCHMARK_HISTORY[0].date}，LPR 已核验至 ${LPR_CHECKED_THROUGH}。 `,
             h('a', { href: LPR_HISTORY_URL, target: '_blank', rel: 'noopener noreferrer' }, 'LPR 官方数据')
           ),
-          interestMode === 'lpr' && lprRes?.afterCheckedThrough &&
+          interestMode === 'lpr' && lprRes.afterCheckedThrough &&
             h('div', { className: 'dsh-ft-hint' }, LPR_AFTER_CHECK_NOTE),
 
           interestMode === 'general' && h('div', { className: 'dsh-ft-field' },
             h('div', { className: 'dsh-ft-field-row' },
-              h('div', { className: 'dsh-ft-field' },
-                h('label', { className: 'dsh-ft-label' }, '利率单位'),
-                h('select', {
-                  className: 'dsh-ft-select',
-                  value: rateUnit,
-                  onChange: e => setRateUnit(e.target.value),
-                  'aria-label': '利率单位',
-                },
-                h('option', { value: 'year' }, '年利率（%）'),
-                h('option', { value: 'month' }, '月利率（‰）'),
-                h('option', { value: 'day' }, '日利率（‱ 万分之）'))
-              ),
-              h('div', { className: 'dsh-ft-field' },
-                h('label', { className: 'dsh-ft-label' }, '利率数值'),
-                h('input', {
-                  type: 'text',
-                  inputMode: 'decimal',
-                  className: 'dsh-ft-input',
-                  value: rateStr,
-                  onChange: e => setRateStr(e.target.value),
-                  placeholder: '例如 3.00',
-                  'aria-label': '利率数值',
-                })
-              )
+              selectField('利率单位', rateUnit, setRateUnit,
+                [['year', '年利率（%）'], ['month', '月利率（‰）'], ['day', '日利率（‱ 万分之）']]),
+              inputField('利率数值', rateStr, setRateStr, { placeholder: '例如 3.00' })
             ),
-            rateUnit === 'year' && h('div', { className: 'dsh-ft-field', style: { marginTop: '6px' } },
-              h('label', { className: 'dsh-ft-label' }, '全年计息基数'),
-              h('select', {
-                className: 'dsh-ft-select',
-                value: String(yearBasis),
-                onChange: e => setYearBasis(Number(e.target.value)),
-                'aria-label': '全年计息基数',
-              },
-              h('option', { value: '365' }, '365 天/年（司法常用）'),
-              h('option', { value: '360' }, '360 天/年（银行惯例）'))
-            ),
+            rateUnit === 'year' && selectField('全年计息基数', String(yearBasis), value => setYearBasis(Number(value)),
+              [['365', '365 天/年（司法常用）'], ['360', '360 天/年（银行惯例）']], { fieldStyle: { marginTop: '6px' } }),
             h('div', { className: 'dsh-ft-quick-pills', style: { marginTop: '4px' } },
               [
                 { label: '1年LPR 3.0%', val: '3.00' },
@@ -2207,25 +1970,17 @@ window.__ModuleLoader__.load({
             )
           ),
 
-          dateOrderError && h('div', { className: 'dsh-ft-calc-error', role: 'alert' }, dateOrderError),
+          dateOrderError && (interestMode !== 'lpr' || lprRes.error !== dateOrderError) &&
+            h('div', { className: 'dsh-ft-calc-error', role: 'alert' }, dateOrderError),
 
           interestMode === 'lpr'
-            ? (lprRes?.ok
+            ? (lprRes.ok
               ? h(
                 'div',
                 { className: 'dsh-ft-result-card' },
-                h('div', { className: 'dsh-ft-result-line' },
-                  h('span', null, `总计息天数（${lprRes.segments.length} 段）`),
-                  h('span', { 'data-testid': 'dsh-ft-lpr-days' }, `${lprRes.totalDays} 天`)
-                ),
-                h('div', { className: 'dsh-ft-result-line' },
-                  h('span', null, '利息总额'),
-                  h('span', { style: { fontWeight: 600 }, 'data-testid': 'dsh-ft-interest-amount' }, formatYuan(lprRes.interest))
-                ),
-                h('div', { className: 'dsh-ft-result-total' },
-                  h('span', null, '本息合计'),
-                  h('span', { className: 'dsh-ft-result-total-num', 'data-testid': 'dsh-ft-interest-total' }, formatYuan(lprRes.total))
-                ),
+                resultLine(`总计息天数（${lprRes.segments.length} 段）`, `${lprRes.totalDays} 天`, { testId: 'dsh-ft-lpr-days' }),
+                resultLine('利息总额', formatYuan(lprRes.interest), { emphasized: true, testId: 'dsh-ft-interest-amount' }),
+                resultLine('本息合计', formatYuan(lprRes.total), { total: true, testId: 'dsh-ft-interest-total' }),
                 lprRes.segments.length > 0 && h(
                   'div',
                   { className: 'dsh-ft-segments', 'data-testid': 'dsh-ft-lpr-segments' },
@@ -2251,20 +2006,14 @@ window.__ModuleLoader__.load({
                   h('button', { type: 'button', className: 'dsh-ft-small-btn', onClick: () => copyText(buildIntCopy()) }, copyState === 'ok' ? '已复制 ✓' : copyState === 'error' ? '复制失败' : '复制明细')
                 )
               )
-              : (lprRes?.error
+              : (lprRes.error
                 ? h('div', { className: 'dsh-ft-calc-error', role: 'alert' }, lprRes.error)
                 : h('div', { className: 'dsh-ft-hint' }, '填写本金及起止日期，自动按 LPR 历史节点分段计算（2019-08-20 前自动衔接央行贷款基准利率）。')))
             : (intRes ? h(
               'div',
               { className: 'dsh-ft-result-card' },
-              h('div', { className: 'dsh-ft-result-line' },
-                h('span', null, '利息金额'),
-                h('span', { style: { fontWeight: 600 }, 'data-testid': 'dsh-ft-interest-amount' }, formatYuan(intRes.interest))
-              ),
-              h('div', { className: 'dsh-ft-result-total' },
-                h('span', null, '本息合计'),
-                h('span', { className: 'dsh-ft-result-total-num', 'data-testid': 'dsh-ft-interest-total' }, formatYuan(intRes.total))
-              ),
+              resultLine('利息金额', formatYuan(intRes.interest), { emphasized: true, testId: 'dsh-ft-interest-amount' }),
+              resultLine('本息合计', formatYuan(intRes.total), { total: true, testId: 'dsh-ft-interest-total' }),
               h('div', { className: 'dsh-ft-btn-row', style: { justifyContent: 'flex-end' } },
                 h('button', {
                   type: 'button',
